@@ -20,12 +20,14 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-alauto_app}:${POSTGRES_PASSWORD:-alauto}@db:5432/${POSTGRES_DB:-alauto}
-    command: sh -c "alembic upgrade head && python app/seed.py && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    command: sh -c "alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     depends_on:
       db:
         condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - ./storage-photos:/app/storage-photos
 
   frontend:
     build:

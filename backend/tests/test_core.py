@@ -4,6 +4,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 from app.database import Base, get_db
 from app.main import add_order, app, assign_order, create_product
 from app.models import Branch, Client, Order, User, UserRole
@@ -12,7 +13,9 @@ from app.security import create_access_token, hash_password
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
     try: yield session
@@ -53,16 +56,25 @@ def test_employee_requires_branch():
     with pytest.raises(ValidationError):
         EmployeeIn(name="Сотрудник", login="employee", password="password", role=UserRole.employee)
 
-def test_branchless_employee_cannot_list_clients(db):
-    employee = User(name="Сотрудник", login="employee", password_hash=hash_password("password"), role=UserRole.employee)
-    db.add(employee); db.commit()
+def test_employee_can_list_clients_from_both_branches(db):
+    first = Branch(name="Первый", code="first")
+    second = Branch(name="Второй", code="second")
+    employee = User(name="Сотрудник", login="employee", password_hash=hash_password("password"), role=UserRole.employee, branch=first)
+    db.add_all([first, second, employee])
+    db.flush()
+    db.add_all([
+        Client(name="Иван", phone="+79990000001", branch_id=first.id),
+        Client(name="Пётр", phone="+79990000002", branch_id=second.id),
+    ])
+    db.commit()
     def override_db():
         yield db
     app.dependency_overrides[get_db] = override_db
     try:
         from fastapi.testclient import TestClient
         response = TestClient(app).get("/api/clients", headers={"Authorization": f"Bearer {create_access_token(employee)}"})
-        assert response.status_code == 403
+        assert response.status_code == 200
+        assert {client["name"] for client in response.json()} == {"Иван", "Пётр"}
     finally:
         app.dependency_overrides.clear()
 

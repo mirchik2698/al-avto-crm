@@ -1,9 +1,9 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import re
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
-from app.models import MailingStatus, OrderStatus, ProductType, UserRole
+from app.models import MailingStatus, OrderStatus, ProductType, StorageStatus, UserRole
 
 Money = Annotated[Decimal, Field(max_digits=12, decimal_places=2, ge=0)]
 
@@ -21,6 +21,12 @@ class EmployeeIn(BaseModel):
     password: str | None = Field(default=None, min_length=4, max_length=128)
     role: UserRole = UserRole.employee
     branch_id: int | None = None
+
+    @model_validator(mode="after")
+    def branch_required_for_employee(self):
+        if self.role == UserRole.employee and self.branch_id is None:
+            raise ValueError("Сотруднику необходимо назначить филиал")
+        return self
 
 class EmployeeOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -101,6 +107,48 @@ class ClientOut(ClientInBase):
     code: str
     created_at: datetime
 
+class StorageStatusIn(BaseModel):
+    status: StorageStatus
+
+class TireStorageIn(BaseModel):
+    client_id: int
+    car: str = Field(min_length=1, max_length=160)
+    tire_set: str = Field(min_length=1, max_length=300)
+    quantity: int = Field(default=4, ge=1, le=999)
+    fee: Money = Decimal("0")
+    status: StorageStatus = StorageStatus.stored
+    note: str | None = None
+    contract_no: str | None = Field(default=None, max_length=40)
+    act_no: str | None = Field(default=None, max_length=40)
+    contract_date: date | None = None
+    act_date: date | None = None
+    period_from: date | None = None
+    period_to: date | None = None
+    tire_brand: str | None = Field(default=None, max_length=120)
+    prod_year: int | None = Field(default=None, ge=1950, le=2100)
+    season: str | None = Field(default=None, max_length=64)
+    condition: Literal["new", "used"] | None = None
+    tread_mm: Decimal | None = Field(default=None, ge=0, le=25)
+    caps: str | None = Field(default=None, max_length=120)
+    sensors: str | None = Field(default=None, max_length=120)
+    disk_damage: str | None = Field(default=None, max_length=200)
+    tire_damage: str | None = Field(default=None, max_length=200)
+
+class TireStorageOut(TireStorageIn):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    accepted_at: datetime
+    issued_at: datetime | None
+
+class TireStoragePhotoOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    storage_id: int
+    original_name: str
+    mime_type: str
+    size_bytes: int
+    created_at: datetime
+
 class SupplierIn(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
     markup_percent: Decimal = Field(default=Decimal("25"), ge=0, le=100)
@@ -116,15 +164,23 @@ class SupplierOut(BaseModel):
     last_sync_at: datetime | None
 
 class StockRowIn(BaseModel):
+    kind: Literal["tire", "wheel"] = "tire"
     brand: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
     price: Money
     stock: int = Field(default=0, ge=0, le=9999)
     season: Literal["Лето", "Зима", "Всесезон"] = "Всесезон"
-    width: int = Field(ge=100, le=400)
-    profile: int = Field(ge=20, le=100)
+    width: int | float = Field(default=0, ge=0, le=400)
+    profile: int | None = Field(default=None, ge=20, le=100)
     diameter: int = Field(ge=10, le=30)
+    bolt_pattern: str | None = Field(default=None, max_length=24)
     row: int = 0
+
+    @model_validator(mode="after")
+    def matching_kind(self):
+        if self.kind == "tire" and (self.width < 100 or self.profile is None):
+            raise ValueError("Для шины обязательны ширина (100+), профиль и диаметр")
+        return self
 
 class StockConfirmIn(BaseModel):
     filename: str | None = Field(default=None, max_length=200)
@@ -136,6 +192,7 @@ class IngestItemIn(BaseModel):
     price: Money
     stock: int = Field(default=0, ge=0, le=9999)
     season: Literal["Лето", "Зима", "Всесезон"] | None = None
+    bolt_pattern: str | None = Field(default=None, max_length=24)
 
 class IngestIn(BaseModel):
     items: list[IngestItemIn] = Field(min_length=1)
@@ -154,6 +211,7 @@ class OrderDetails(BaseModel):
     total_amount: Money
     deposit: Money = Decimal("5000")
     status: OrderStatus = OrderStatus.in_transit
+    expected_receive_date: date | None = None
     items: list[OrderItemIn]
 
 class NewOrderClient(ClientIn):
@@ -191,11 +249,16 @@ class OrderOut(BaseModel):
     deposit: Decimal
     remainder: Decimal
     status: OrderStatus
+    phone_marked: bool = False
+    expected_receive_date: date | None = None
     created_at: datetime
     items: list[OrderItemOut]
 
 class OrderStatusIn(BaseModel):
     status: OrderStatus
+
+class OrderPhoneFlagIn(BaseModel):
+    value: bool
 
 class MailingIn(BaseModel):
     subject: str = Field(min_length=1, max_length=180)

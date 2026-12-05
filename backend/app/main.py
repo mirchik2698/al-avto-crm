@@ -1,29 +1,102 @@
+import asyncio
+import logging
+import shutil
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
+from app.cleanup import clean_completed_orders
 from app.config import settings
 from app.database import get_db
 from app.importing import preview_excel
-from app.models import Branch, Client, Mailing, Order, OrderItem, OrderStatus, Product, ProductType, StockList, Supplier, TireSpec, User, UserRole, WheelSpec
+from app.models import Branch, Client, Mailing, Order, OrderItem, OrderStatus, Product, ProductType, StockList, StorageStatus, Supplier, TireSpec, TireStorage, TireStoragePhoto, User, UserRole, WheelSpec
 from app.schemas import (ClientIn, ClientOut, EmployeeIn, EmployeeOut, ImportConfirm, ImportPreview, IngestIn, MailingIn, MailingOut, OrderCreate, OrderOut,
-                         OrderStatusIn, ProductIn, ProductOut, StockConfirmIn, SupplierIn, TokenOut, UserOut)
+                         OrderPhoneFlagIn, OrderStatusIn, ProductIn, ProductOut, StockConfirmIn, StorageStatusIn, SupplierIn, TokenOut, TireStorageIn, TireStorageOut, TireStoragePhotoOut, UserOut)
 from app.security import create_access_token, current_user, hash_password, require_roles, verify_password
 from app.supplier_stock import (apply_stock, generate_api_key, hash_api_key, normalize_ingest_item,
                                 preview_supplier_stock, slugify_code)
 
-app = FastAPI(title="АлАвто API", version="0.2.0", description="API шинного центра. Отправка рассылок пока не реализована.")
+logger = logging.getLogger(__name__)
+
+STORAGE_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+STORAGE_PHOTO_MAX_COUNT = 12
+
+
+def storage_photo_directory(record_id: int) -> Path:
+    return Path(settings.storage_photo_dir) / str(record_id)
+
+
+def tire_storage_or_404(db: Session, record_id: int) -> TireStorage:
+    record = db.get(TireStorage, record_id)
+    if not record:
+        raise HTTPException(404, "Запись не найдена")
+    return record
+
+
+def tire_storage_photo_or_404(db: Session, record_id: int, photo_id: int) -> TireStoragePhoto:
+    photo = db.get(TireStoragePhoto, photo_id)
+    if not photo or photo.storage_id != record_id:
+        raise HTTPException(404, "Фотография не найдена")
+    return photo
+
+
+def storage_photo_format(content: bytes) -> tuple[str, str]:
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    raise HTTPException(422, "Поддерживаются только фотографии JPG, PNG или WebP")
+
+
+async def periodically_clean_orders():
+    while True:
+        try:
+            count = await asyncio.to_thread(clean_completed_orders)
+            if count:
+                logger.info("Удалено завершённых заказов старше 30 дней: %s", count)
+        except Exception:
+            logger.exception("Не удалось удалить просроченные заказы")
+        await asyncio.sleep(3600)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cleanup = asyncio.create_task(periodically_clean_orders())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
+
+
+app = FastAPI(title="АлАвто API", version="0.2.0", description="API шинного центра. Отправка рассылок пока не реализована.", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[item.strip() for item in settings.cors_origins.split(",")], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 CATALOG_SOURCES = {1: ("discovery",), 2: ("asia tyres", "asia tires", "asia")}
 
-def filter_catalog_source(query, source):
+def source_supplier_names(db: Session, source: int) -> list[str]:
+    names = list(CATALOG_SOURCES.get(source, ()))
+    for supplier in db.scalars(select(Supplier).where(Supplier.wheel_sources == source)).all():
+        low = supplier.name.lower().strip()
+        if low not in names:
+            names.append(low)
+    return names
+
+def filter_catalog_source(query, source, db: Session):
     if source is None:
         return query
-    return query.where(func.lower(func.trim(Product.supplier)).in_(CATALOG_SOURCES[source]))
+    return query.where(func.lower(func.trim(Product.supplier)).in_(source_supplier_names(db, source)))
 
 def product_query():
     return select(Product).options(selectinload(Product.tire), selectinload(Product.wheel))
@@ -51,8 +124,9 @@ def create_product(db: Session, payload: ProductIn) -> Product:
     db.add(product)
     return product
 
-def order_or_404(db: Session, order_id: int) -> Order:
-    order = db.scalar(select(Order).options(selectinload(Order.items)).where(Order.id == order_id))
+def order_or_404(db: Session, order_id: int, *, lock: bool = False) -> Order:
+    query = select(Order).options(selectinload(Order.items)).where(Order.id == order_id)
+    order = db.scalar(query.with_for_update() if lock else query)
     if not order:
         raise HTTPException(404, "Заказ не найден")
     return order
@@ -65,9 +139,13 @@ def branch_or_404(db: Session, branch_id: int | None) -> Branch:
 
 def employee_branch_id(user: User) -> int | None:
     """Филиал сотрудника; у администратора None — доступ ко всем филиалам."""
+    if user.role == UserRole.employee and user.branch_id is None:
+        raise HTTPException(403, "Сотруднику не назначен филиал")
     return user.branch_id if user.role == UserRole.employee else None
 
-def require_order_edit(user: User, order: Order) -> None:
+def require_order_edit(user: User | None, order: Order) -> None:
+    if user is None:
+        return
     branch = employee_branch_id(user)
     if branch is not None and order.branch_id != branch:
         raise HTTPException(403, "Этот заказ создан в другом филиале — редактировать может только его филиал или Администратор")
@@ -76,6 +154,43 @@ def require_client_edit(user: User, client: Client) -> None:
     branch = employee_branch_id(user)
     if branch is not None and client.branch_id != branch:
         raise HTTPException(403, "Клиент из другой базы — доступ только у Администратора")
+
+# Клиентская база общая для обоих филиалов: сотрудники видят и правят всех клиентов,
+# независимо от того, каким филиалом клиент был заведён.
+
+# Автораспределение заказов по филиалу создавшего сотрудника (2026-11-28).
+# Логин → (варианты кода филиала, варианты названия): nikolay → «АлАвто», sergey-admin → «Дискотека».
+# Название сравнивается точным совпадением и по коду: в PostgreSQL с локалью C
+# lower()/ILIKE не работают для кириллицы, а код филиала «АлАвто» на сервере — alavto.
+CREATOR_BRANCH = {
+    "nikolay": ("alavto", "al-avto", "АлАвто"),
+    "sergey-admin": ("diskoteka", "Дискотека"),
+}
+
+def creator_branch_id(db: Session, user: User | None) -> int | None:
+    """Филиал для нового заказа: по логину создателя, иначе — филиал сотрудника."""
+    if user is None:
+        return None
+    target = CREATOR_BRANCH.get((user.login or "").lower())
+    if target:
+        conditions = []
+        for value in target:
+            if value.isascii():
+                conditions.append(func.lower(Branch.code) == value.lower())
+            else:
+                conditions.append(Branch.name == value)
+        branch = db.scalar(select(Branch).where(or_(*conditions)))
+        if branch:
+            return branch.id
+    return employee_branch_id(user)
+
+def apply_order_status(order: Order, status: OrderStatus) -> None:
+    if status == OrderStatus.completed and order.status != OrderStatus.completed.value:
+        order.completed_at = datetime.now(timezone.utc)
+    elif status != OrderStatus.completed:
+        order.completed_at = None
+    order.status = status.value
+
 
 def assign_order(db: Session, order: Order, payload: OrderCreate, creator: User | None = None) -> Order:
     if payload.new_client is not None:
@@ -86,19 +201,27 @@ def assign_order(db: Session, order: Order, payload: OrderCreate, creator: User 
         client_id: int | None = client.id
     else:
         client_id = payload.client_id
-    if not client_id or not db.get(Client, client_id):
+    if not client_id:
         raise HTTPException(422, "Клиент не найден")
+    client = db.get(Client, client_id)
+    if not client:
+        raise HTTPException(422, "Клиент не найден")
+    if creator is not None:
+        require_client_edit(creator, client)
     for item in payload.items:
         if item.product_id is not None:
             product_or_404(db, item.product_id)
-    client = db.get(Client, client_id)
-    order.branch_id = employee_branch_id(creator) if creator else client.branch_id
+    if order.branch_id is None:
+        # Филиал проставляется при создании заказа (nikolay → «АлАвто»,
+        # sergey-admin → «Дискотека») и не меняется при последующих правках.
+        order.branch_id = creator_branch_id(db, creator) or client.branch_id
     order.client_id = client_id
     # Поставщик заказа — сводка по позициям: заказы делаются не из нашей номенклатуры.
     order.supplier = payload.supplier or (payload.items[0].supplier if payload.items else None)
     order.comment, order.total_amount, order.deposit = payload.comment, payload.total_amount, payload.deposit
+    order.expected_receive_date = payload.expected_receive_date
     order.remainder = max(payload.total_amount - payload.deposit, Decimal("0"))
-    order.status = payload.status.value
+    apply_order_status(order, payload.status)
     order.items = [OrderItem(name=item.name, supplier=item.supplier, product_id=item.product_id,
                              quantity=item.quantity, unit_price=item.unit_price) for item in payload.items]
     return order
@@ -120,11 +243,19 @@ def unique_supplier_code(db: Session, name: str) -> str:
         code = f"{base}-{suffix}"
     return code
 
-def supplier_variant(supplier: Supplier) -> str | None:
+def supplier_tire_variant(supplier: Supplier) -> int | None:
     low = supplier.name.strip().lower().replace("-", " ")
     for number, names in CATALOG_SOURCES.items():
-        if low in names:
-            return f"Вариант {number}"
+        if low.split()[0] in names or low in names:
+            return number
+    return None
+
+def supplier_variant(supplier: Supplier) -> str | None:
+    tire_number = supplier_tire_variant(supplier)
+    if tire_number:
+        return f"Шины: вариант {tire_number}"
+    if supplier.wheel_sources:
+        return f"Диски: вариант {supplier.wheel_sources}"
     return None
 
 def supplier_payload(db: Session, supplier: Supplier) -> dict:
@@ -134,6 +265,7 @@ def supplier_payload(db: Session, supplier: Supplier) -> dict:
             "markup_percent": str(supplier.markup_percent), "active": supplier.active,
             "has_key": bool(supplier.api_key_hash), "last_sync_at": supplier.last_sync_at,
             "lists": len(lists), "last_rows_ok": last.rows_ok if last else None,
+            "wheel_sources": supplier.wheel_sources, "tire_variant": supplier_tire_variant(supplier),
             "variant": supplier_variant(supplier)}
 
 @app.get("/api/users", response_model=list[EmployeeOut], tags=["employees"])
@@ -199,7 +331,7 @@ def tires(width: int | None = None, profile: int | None = None, diameter: int | 
           price_from: Decimal | None = None, price_to: Decimal | None = None, min_stock: int | None = None,
           commercial: bool | None = None, studded: bool | None = None, source: int | None = Query(None, ge=1, le=2), db: Session = Depends(get_db)):
     query = product_query().join(TireSpec).where(Product.type == ProductType.tire, Product.active.is_(True))
-    query = filter_catalog_source(query, source)
+    query = filter_catalog_source(query, source, db)
     for column, value in [(TireSpec.width, width), (TireSpec.profile, profile), (TireSpec.diameter, diameter), (TireSpec.season, season), (TireSpec.commercial, commercial), (TireSpec.studded, studded)]:
         if value is not None: query = query.where(column == value)
     if price_from is not None: query = query.where(Product.price >= price_from)
@@ -210,9 +342,9 @@ def tires(width: int | None = None, profile: int | None = None, diameter: int | 
 @app.get("/api/catalog/wheels", response_model=list[ProductOut], tags=["catalog"])
 def wheels(diameter: int | None = None, bolt_pattern: str | None = None, width: Decimal | None = None,
            center_bore: Decimal | None = None, et_from: Decimal | None = None, et_to: Decimal | None = None,
-           source: int | None = Query(None, ge=1, le=2), db: Session = Depends(get_db)):
+           source: int | None = Query(None, ge=1, le=7), db: Session = Depends(get_db)):
     query = product_query().join(WheelSpec).where(Product.type == ProductType.wheel, Product.active.is_(True))
-    query = filter_catalog_source(query, source)
+    query = filter_catalog_source(query, source, db)
     for column, value in [(WheelSpec.diameter, diameter), (WheelSpec.bolt_pattern, bolt_pattern), (WheelSpec.width, width), (WheelSpec.center_bore, center_bore)]:
         if value is not None: query = query.where(column == value)
     if et_from is not None: query = query.where(WheelSpec.et >= et_from)
@@ -224,9 +356,13 @@ def list_products(db: Session = Depends(get_db), _: User = Depends(require_roles
     return db.scalars(product_query().order_by(Product.id.desc())).all()
 
 @app.get("/api/order-products", response_model=list[ProductOut], tags=["orders"])
-def order_products(db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin)), client_id: int | None = None):
+def order_products(db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin)), client_id: int | None = None):
     ids = select(OrderItem.product_id)
     if client_id is not None:
+        client = db.get(Client, client_id)
+        if not client:
+            raise HTTPException(404, "Клиент не найден")
+        require_client_edit(user, client)
         ids = ids.join(Order, Order.id == OrderItem.order_id).where(Order.client_id == client_id)
     return db.scalars(product_query().where(Product.id.in_(ids))).all()
 
@@ -260,6 +396,20 @@ def add_supplier(payload: SupplierIn, db: Session = Depends(get_db), _: User = D
 def update_supplier(supplier_id: int, payload: SupplierIn, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
     supplier = supplier_or_404(db, supplier_id)
     supplier.name, supplier.markup_percent, supplier.active = payload.name, payload.markup_percent, supplier.active
+    db.commit()
+    return supplier_payload(db, supplier)
+
+class WheelSourceIn(BaseModel):
+    wheel_sources: int | None = Field(default=None, ge=1, le=7)
+
+@app.put("/api/suppliers/{supplier_id}/wheel-sources", tags=["suppliers"])
+def set_supplier_wheel_source(supplier_id: int, payload: WheelSourceIn | None = None, wheel_sources: int | None = Query(None, ge=1, le=7), db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.admin))):
+    supplier = supplier_or_404(db, supplier_id)
+    if payload is not None and payload.wheel_sources is not None:
+        wheel_sources = payload.wheel_sources
+    if wheel_sources is not None and db.scalar(select(Supplier.id).where(Supplier.wheel_sources == wheel_sources, Supplier.id != supplier_id)):
+        raise HTTPException(409, f"Вариант {wheel_sources} для дисков уже занят поставщиком")
+    supplier.wheel_sources = wheel_sources
     db.commit()
     return supplier_payload(db, supplier)
 
@@ -328,11 +478,9 @@ def ingest_stock(code: str, payload: IngestIn, db: Session = Depends(get_db), x_
 
 @app.get("/api/clients", response_model=list[ClientOut], tags=["clients"])
 def list_clients(branch_id: int | None = None, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    """База клиентов общая: каждый сотрудник видит всех клиентов обоих филиалов."""
     query = select(Client).order_by(Client.id.desc())
-    branch = employee_branch_id(user)
-    if branch is not None:
-        query = query.where(Client.branch_id == branch)
-    elif branch_id is not None:
+    if branch_id is not None:
         query = query.where(Client.branch_id == branch_id)
     return db.scalars(query).all()
 
@@ -348,7 +496,6 @@ def add_client(payload: ClientIn, branch_id: int | None = None, db: Session = De
 def update_client(client_id: int, payload: ClientIn, branch_id: int | None = None, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
     client = db.get(Client, client_id)
     if not client: raise HTTPException(404, "Клиент не найден")
-    require_client_edit(user, client)
     for key, value in payload.model_dump().items(): setattr(client, key, value)
     if branch_id is not None:
         if user.role != UserRole.admin:
@@ -361,10 +508,110 @@ def update_client(client_id: int, payload: ClientIn, branch_id: int | None = Non
 def delete_client(client_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
     client = db.get(Client, client_id)
     if not client: raise HTTPException(404, "Клиент не найден")
-    require_client_edit(user, client)
     if db.scalar(select(Order.id).where(Order.client_id == client_id)):
         raise HTTPException(409, "У клиента есть заказы — сначала удалите или перенесите заказы")
     db.delete(client); db.commit()
+
+@app.get("/api/tire-storage", response_model=list[TireStorageOut], tags=["tire-storage"])
+def list_tire_storage(db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin)),
+                      client_id: int | None = None, status: StorageStatus | None = None):
+    query = select(TireStorage).order_by(TireStorage.id.desc())
+    if client_id is not None:
+        query = query.where(TireStorage.client_id == client_id)
+    if status is not None:
+        query = query.where(TireStorage.status == status.value)
+    return db.scalars(query).all()
+
+@app.get("/api/tire-storage/{record_id}/photos", response_model=list[TireStoragePhotoOut], tags=["tire-storage"])
+def list_tire_storage_photos(record_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    tire_storage_or_404(db, record_id)
+    return db.scalars(select(TireStoragePhoto).where(TireStoragePhoto.storage_id == record_id).order_by(TireStoragePhoto.id)).all()
+
+@app.post("/api/tire-storage/{record_id}/photos", response_model=TireStoragePhotoOut, status_code=201, tags=["tire-storage"])
+async def upload_tire_storage_photo(record_id: int, file: UploadFile = File(...), db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    tire_storage_or_404(db, record_id)
+    count = db.scalar(select(func.count(TireStoragePhoto.id)).where(TireStoragePhoto.storage_id == record_id)) or 0
+    if count >= STORAGE_PHOTO_MAX_COUNT:
+        raise HTTPException(409, f"К одной записи можно прикрепить не более {STORAGE_PHOTO_MAX_COUNT} фотографий")
+    content = await file.read(STORAGE_PHOTO_MAX_BYTES + 1)
+    if len(content) > STORAGE_PHOTO_MAX_BYTES:
+        raise HTTPException(413, "Размер фотографии не должен превышать 10 МБ")
+    mime_type, extension = storage_photo_format(content)
+    original_name = (file.filename or "photo").replace("\\", "/").rsplit("/", 1)[-1][:255] or "photo"
+    stored_name = uuid4().hex + extension
+    directory = storage_photo_directory(record_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / stored_name
+    try:
+        path.write_bytes(content)
+        photo = TireStoragePhoto(storage_id=record_id, stored_name=stored_name, original_name=original_name,
+                                 mime_type=mime_type, size_bytes=len(content))
+        db.add(photo)
+        db.commit()
+        db.refresh(photo)
+        return photo
+    except Exception:
+        db.rollback()
+        path.unlink(missing_ok=True)
+        raise
+
+@app.get("/api/tire-storage/{record_id}/photos/{photo_id}/file", tags=["tire-storage"])
+def get_tire_storage_photo(record_id: int, photo_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    photo = tire_storage_photo_or_404(db, record_id, photo_id)
+    path = storage_photo_directory(record_id) / photo.stored_name
+    if not path.is_file():
+        raise HTTPException(404, "Файл фотографии не найден")
+    return FileResponse(path, media_type=photo.mime_type, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+@app.delete("/api/tire-storage/{record_id}/photos/{photo_id}", status_code=204, tags=["tire-storage"])
+def delete_tire_storage_photo(record_id: int, photo_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    photo = tire_storage_photo_or_404(db, record_id, photo_id)
+    db.delete(photo)
+    db.commit()
+    directory = storage_photo_directory(record_id)
+    (directory / photo.stored_name).unlink(missing_ok=True)
+    try:
+        directory.rmdir()
+    except OSError:
+        pass
+
+@app.post("/api/tire-storage", response_model=TireStorageOut, status_code=201, tags=["tire-storage"])
+def add_tire_storage(payload: TireStorageIn, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    if not db.get(Client, payload.client_id):
+        raise HTTPException(404, "РљР»РёРµРЅС‚ РЅРµ РЅР°Р№РґРµРЅ")
+    record = TireStorage(**payload.model_dump())
+    db.add(record); db.commit(); db.refresh(record); return record
+
+@app.put("/api/tire-storage/{record_id}", response_model=TireStorageOut, tags=["tire-storage"])
+def update_tire_storage(record_id: int, payload: TireStorageIn, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    record = db.get(TireStorage, record_id)
+    if not record: raise HTTPException(404, "Р—Р°РїРёСЃСЊ РЅРµ РЅР°Р№РґРµРЅР°")
+    if not db.get(Client, payload.client_id):
+        raise HTTPException(404, "РљР»РёРµРЅС‚ РЅРµ РЅР°Р№РґРµРЅ")
+    for key, value in payload.model_dump().items():
+        setattr(record, key, value)
+    if record.status == StorageStatus.returned.value and record.issued_at is None:
+        record.issued_at = datetime.now(timezone.utc)
+    if record.status == StorageStatus.stored.value:
+        record.issued_at = None
+    db.commit(); db.refresh(record); return record
+
+@app.patch("/api/tire-storage/{record_id}/status", response_model=TireStorageOut, tags=["tire-storage"])
+def set_tire_storage_status(record_id: int, payload: StorageStatusIn, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    record = db.get(TireStorage, record_id)
+    if not record: raise HTTPException(404, "Р—Р°РїРёСЃСЊ РЅРµ РЅР°Р№РґРµРЅР°")
+    record.status = payload.status.value
+    if record.status == StorageStatus.returned.value and record.issued_at is None:
+        record.issued_at = datetime.now(timezone.utc)
+    if record.status == StorageStatus.stored.value:
+        record.issued_at = None
+    db.commit(); db.refresh(record); return record
+
+@app.delete("/api/tire-storage/{record_id}", status_code=204, tags=["tire-storage"])
+def delete_tire_storage(record_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    record = tire_storage_or_404(db, record_id)
+    db.delete(record); db.commit()
+    shutil.rmtree(storage_photo_directory(record_id), ignore_errors=True)
 
 @app.get("/api/orders", response_model=list[OrderOut], tags=["orders"])
 def list_orders(db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.employee, UserRole.admin)), client_id: int | None = None,
@@ -394,10 +641,10 @@ def add_order(payload: OrderCreate, db: Session = Depends(get_db), user: User = 
 
 @app.put("/api/orders/{order_id}", response_model=OrderOut, tags=["orders"])
 def update_order(order_id: int, payload: OrderCreate, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
-    order = order_or_404(db, order_id)
+    order = order_or_404(db, order_id, lock=True)
     require_order_edit(user, order)
     try:
-        assign_order(db, order, payload)
+        assign_order(db, order, payload, creator=user)
         db.commit()
     except Exception:
         db.rollback()
@@ -406,15 +653,29 @@ def update_order(order_id: int, payload: OrderCreate, db: Session = Depends(get_
 
 @app.patch("/api/orders/{order_id}/status", response_model=OrderOut, tags=["orders"])
 def set_order_status(order_id: int, payload: OrderStatusIn, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
-    order = order_or_404(db, order_id)
+    order = order_or_404(db, order_id, lock=True)
     require_order_edit(user, order)
-    order.status = payload.status.value
+    apply_order_status(order, payload.status)
     db.commit()
     return order_or_404(db, order.id)
 
-@app.delete("/api/orders/{order_id}", status_code=409, tags=["orders"])
-def orders_not_deleted(order_id: int, _: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
-    raise HTTPException(409, "Удаление заказов отключено: сохраняется история")
+@app.patch("/api/orders/{order_id}/phone-flag", response_model=OrderOut, tags=["orders"])
+def set_order_phone_flag(order_id: int, payload: OrderPhoneFlagIn, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    """Галочка у телефона клиента в карточке заказа: телефон становится полупрозрачным."""
+    order = order_or_404(db, order_id)
+    require_order_edit(user, order)
+    order.phone_marked = payload.value
+    db.commit()
+    return order_or_404(db, order.id)
+
+@app.delete("/api/orders/{order_id}", status_code=204, tags=["orders"])
+def delete_completed_order(order_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles(UserRole.employee, UserRole.admin))):
+    order = order_or_404(db, order_id, lock=True)
+    require_order_edit(user, order)
+    if order.status != OrderStatus.completed.value:
+        raise HTTPException(409, "Удалить можно только завершённый заказ")
+    db.delete(order)
+    db.commit()
 
 @app.get("/api/mailings", response_model=list[MailingOut], tags=["mailings"])
 def list_mailings(db: Session = Depends(get_db), _: User = Depends(require_roles(UserRole.admin))):

@@ -1,8 +1,8 @@
 import enum
 import re
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text, event, func, select
+from sqlalchemy import Boolean, Date, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text, event, func, select
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -16,7 +16,12 @@ class ProductType(str, enum.Enum):
 
 class OrderStatus(str, enum.Enum):
     in_transit = "in_transit"
+    ready_for_pickup = "ready_for_pickup"
     completed = "completed"
+
+class StorageStatus(str, enum.Enum):
+    stored = "stored"
+    returned = "returned"
 
 class MailingStatus(str, enum.Enum):
     draft = "draft"
@@ -116,6 +121,7 @@ class Supplier(Base):
     code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
     api_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     markup_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("25"))
+    wheel_sources: Mapped[int | None] = mapped_column(Integer, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -144,6 +150,11 @@ class Order(Base):
     deposit: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("5000"))
     remainder: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     status: Mapped[str] = mapped_column(String(20), default=OrderStatus.in_transit.value, index=True)
+    # Отметка сотрудника у телефона клиента в карточке заказа (галочка — телефон «затухает»).
+    phone_marked: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Ориентировочная дата получения заказа клиентом (необязательная).
+    expected_receive_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     client: Mapped[Client] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan")
@@ -159,6 +170,48 @@ class OrderItem(Base):
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     order: Mapped[Order] = relationship(back_populates="items")
     product: Mapped["Product | None"] = relationship()
+
+class TireStorage(Base):
+    """РЎРµР·РѕРЅРЅРѕРµ С…СЂР°РЅРµРЅРёРµ С€РёРЅ: РєРѕРјРїР»РµРєС‚, РїСЂРёРЅСЏС‚С‹Р№ РѕС‚ РєР»РёРµРЅС‚Р°."""
+    __tablename__ = "tire_storage"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("clients.id"), index=True)
+    car: Mapped[str] = mapped_column(String(160))
+    tire_set: Mapped[str] = mapped_column(String(300))
+    quantity: Mapped[int] = mapped_column(Integer, default=4)
+    fee: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0"))
+    status: Mapped[str] = mapped_column(String(20), default=StorageStatus.stored.value, index=True)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    issued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    client: Mapped[Client] = relationship()
+    contract_no: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    act_no: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    contract_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    act_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    period_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    period_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    tire_brand: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    prod_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    season: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    condition: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    tread_mm: Mapped[Decimal | None] = mapped_column(Numeric(4, 1), nullable=True)
+    caps: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    sensors: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    disk_damage: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    tire_damage: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    photos: Mapped[list["TireStoragePhoto"]] = relationship(back_populates="storage", cascade="all, delete-orphan")
+
+class TireStoragePhoto(Base):
+    __tablename__ = "tire_storage_photos"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    storage_id: Mapped[int] = mapped_column(ForeignKey("tire_storage.id", ondelete="CASCADE"), index=True)
+    stored_name: Mapped[str] = mapped_column(String(80), unique=True)
+    original_name: Mapped[str] = mapped_column(String(255))
+    mime_type: Mapped[str] = mapped_column(String(40))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    storage: Mapped[TireStorage] = relationship(back_populates="photos")
 
 class Mailing(Base):
     __tablename__ = "mailings"

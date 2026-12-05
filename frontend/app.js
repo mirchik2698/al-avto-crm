@@ -2,6 +2,10 @@ const state={view:'tires',user:null,tab:'orders',selected:null,importRows:[],bra
 const money=v=>new Intl.NumberFormat('ru-RU').format(Number(v||0));
 const esc=v=>String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 async function api(path,options={}){
+  if (window.alautoPreview) {
+    if (path.startsWith('/catalog/')) return window.alautoPreview.catalog(path);
+    return window.alautoPreview.workspace(path, options);
+  }
   const headers=options.body instanceof FormData?{}:{'Content-Type':'application/json'};
   if(state.user?.token)headers.Authorization=`Bearer ${state.user.token}`;
   const r=await fetch(`/api${path}`,{...options,headers:{...headers,...options.headers}});
@@ -11,6 +15,16 @@ async function api(path,options={}){
     throw Error(detail || 'Не удалось выполнить запрос.');
   }
   return data;
+}
+async function apiBlob(path){
+  const headers={};
+  if(state.user?.token)headers.Authorization=`Bearer ${state.user.token}`;
+  const response=await fetch(`/api${path}`,{headers});
+  if(!response.ok){
+    const data=await response.json().catch(()=>({}));
+    throw Error(data.detail || 'Не удалось загрузить фотографию.');
+  }
+  return response.blob();
 }
 function message(text,type='error'){const el=document.getElementById('appMessage');el.textContent=text;el.className=`app-message ${type}`;setTimeout(()=>el.className='app-message',5000)}
 const schemas={
@@ -61,12 +75,12 @@ function staggeredRearSizes(params) {
 }
 tirePreferences.addEventListener('change', loadCatalog);
 includeTirePair.addEventListener('change', loadCatalog);
-function control([label, name, items], required = false) {
+function control([label, name, items]) {
   const options = items.map((value, index) =>
     `<option value="${index ? esc(value) : ''}">${esc(['bolt_pattern', 'center_bore_min'].includes(name) ? value.replaceAll('.', ',') : value)}</option>`).join('');
   return `<div class="filter-control">
     <label for="filter-${name}">${label}</label>
-    <select id="filter-${name}" name="${name}"${required ? ' required' : ''}>${options}</select>
+    <select id="filter-${name}" name="${name}">${options}</select>
   </div>`;
 }
 
@@ -135,7 +149,7 @@ function renderFilters() {
   primaryFilters.innerHTML = schema.primary.map(field => {
     if (tires && field[1] !== 'season') return sizeGridControl(field);
     if (tires && field[1] === 'season') return tireSeasonControl(field);
-    return control(field, tires);
+    return control(field);
   }).join('');
   if (tires) {
     primaryFilters.prepend(primaryFilters.querySelector('.tire-season'));
@@ -188,7 +202,18 @@ const pageStatus = document.getElementById('catalogPageStatus');
 let wheelPhotos;
 
 let catalogSource = '';
+const wheelVariantNames = ['ШинСервис', '4Точки', 'КИК', 'Вершина', 'BaikalWheels', 'Poca', 'Дакар'];
+const CATALOG_TIRE_SUPPLIERS = ['discovery', 'asia'];
 const catalogSourceGroups = document.querySelectorAll('.catalog-sources');
+
+function renderSourceButtons() {
+  const count = state.view === 'wheels' ? wheelVariantNames.length : CATALOG_TIRE_SUPPLIERS.length;
+  const buttons = [`<button type="button" data-source="" aria-pressed="${String(catalogSource === '')}">Все варианты</button>`]
+    .concat(Array.from({length: count}, (_, index) => index + 1)
+      .map(number => `<button type="button" data-source="${number}" aria-pressed="${String(catalogSource === String(number))}">Вариант ${number}</button>`));
+  for (const group of catalogSourceGroups) group.innerHTML = buttons.join('');
+}
+
 for (const group of catalogSourceGroups) {
   group.addEventListener('click', event => {
     const button = event.target.closest('button[data-source]');
@@ -210,7 +235,7 @@ async function loadCatalog() {
   resultCount.textContent = '';
   productGrid.innerHTML = '<p class="empty-state">Загружаем товары…</p>';
   try {
-    const photos = view === 'wheels'
+    const photos = view === 'wheels' && !window.alautoPreview
       ? (wheelPhotos ||= fetch('/assets/wheel-photos/index.json').then(r => r.ok ? r.json() : {}).catch(() => ({})))
       : {};
     const params = query();
@@ -408,6 +433,7 @@ function switchView(view) {
     button.setAttribute('aria-pressed', String(active));
   });
   renderFilters();
+  renderSourceButtons();
   loadCatalog();
 }
 const employeeArea = document.getElementById('employeeDrawer');
@@ -429,6 +455,7 @@ const workspaceSections = {
   orders: {label:'Заказы', render:ordersView},
   suppliers: {label:'Поставщики', render:suppliersView},
   clients: {label:'Клиенты', render:clientsView},
+  storage: {label:'Хранение шин', render:storageView},
   inventory: {label:'Номенклатура', render:inventoryView},
   mailing: {label:'Рассылки', render:mailingsView},
   employees: {label:'Сотрудники', render:employeesView}
@@ -454,17 +481,26 @@ function workspace() {
   access.innerHTML = `<span class="login-hint">${esc(state.user.name)} · ${admin ? 'Администратор' : 'Сотрудник'}</span>
     <button type="button" class="logout-button" id="logout">Выйти</button>`;
   const tabs = document.querySelector('.employee-tabs');
-  tabs.innerHTML = Object.entries(workspaceSections)
-    .filter(([key]) => key !== 'mailing' || admin)
-    .filter(([key]) => key !== 'employees' || admin)
-    .map(([key, section]) => {
-      const active = state.tab === key;
-      return `<button type="button" class="nav-link${active ? ' active' : ''}" data-tab="${key}" aria-pressed="${active}">${section.label}</button>`;
-    }).join('');
+  const sections = Object.entries(workspaceSections)
+    .filter(([key]) => admin || !['mailing', 'employees'].includes(key));
+  if (!sections.some(([key]) => key === state.tab)) state.tab = 'orders';
+  const isPrimary = ([key]) => ['orders', 'clients'].includes(key);
+  const primary = sections.filter(isPrimary);
+  const additional = sections.filter(section => !isPrimary(section));
+  const tabButton = ([key, section]) => {
+    const active = state.tab === key;
+    return `<button type="button" class="nav-link${active ? ' active' : ''}" data-tab="${key}" aria-pressed="${active}">${section.label}</button>`;
+  };
+  const expanded = additional.some(([key]) => key === state.tab);
+  tabs.innerHTML = `${primary.map(tabButton).join('')}
+    <details class="advanced-filters workspace-more"${expanded ? ' open' : ''}>
+      <summary>Дополнительные разделы</summary>
+      <div class="workspace-more-panel">${additional.map(tabButton).join('')}</div>
+    </details>`;
   access.querySelector('#logout').onclick = () => {
     workspaceRevision++;
     state.user = null;
-    localStorage.removeItem('alauto_session');
+    if (!window.alautoPreview) localStorage.removeItem('alauto_session');
     loginView();
   };
   tabs.querySelectorAll('button').forEach(button => {
@@ -480,9 +516,12 @@ function workspace() {
   });
 }
 
-const orderStatus = {in_transit:'В пути', completed:'Завершён'};
-const suppliers = ['ШинСервис', '4точки', 'Вершина', 'Шинные Решения', 'ПинАвто', 'Asia tyres'];
+const storageStatus = {stored:'На хранении', returned:'Выдано'};
+let storageStatusFilter = '';
+const orderStatus = {in_transit:'В пути', ready_for_pickup:'Готов к выдаче', completed:'Завершён'};
+const suppliers = ['Из наличия', 'ШинСервис', '4точки', 'Вершина', 'Шинные Решения', 'ПинАвто', 'Asia tyres'];
 let orderStatusFilter = 'in_transit';
+let orderBranchFilter = ''; // '' — все филиалы, иначе ID филиала («Все заказы / Дискотека / АлАвто»)
 const dateLabel = value => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString('ru-RU');
@@ -490,6 +529,10 @@ const dateLabel = value => {
 const shortDate = value => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '' : `${String(date.getDate()).padStart(2, '0')}.${String(date.getMonth() + 1).padStart(2, '0')}`;
+};
+const receiveDateLabel = value => {
+  const [year, month, day] = String(value).split('-');
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(value)) ? `${day}.${month}.${year}` : dateLabel(value);
 };
 const plural = (count, forms) => {
   const mod10 = count % 10, mod100 = count % 100;
@@ -502,45 +545,225 @@ function workspaceHeading(label, action, id) {
 function workspaceError(error, revision) {
   if (revision === workspaceRevision) employeeContent.innerHTML = `<p class="empty-state">${esc(error.message)}</p>`;
 }
-function statusTabs(counts) {
-  return `<div class="catalog-sources order-status-tabs" role="group" aria-label="Статус заказов">${Object.entries(orderStatus)
-    .map(([value, label]) => `<button type="button" data-status-filter="${value}" aria-pressed="${orderStatusFilter === value}">${label} <span class="tab-count">${counts[value] || 0}</span></button>`).join('')}</div>`;
+function statusTabs(counts, activeStatus, searching) {
+  const choices = searching ? {'': 'Все', ...orderStatus} : orderStatus;
+  return `<div class="catalog-sources order-status-tabs" role="group" aria-label="Статус заказов">${Object.entries(choices)
+    .map(([value, label]) => `<button type="button" data-status-filter="${value}" aria-pressed="${activeStatus === value}">${label} <span class="tab-count">${value ? counts[value] : counts.in_transit + counts.ready_for_pickup + counts.completed}</span></button>`).join('')}</div>`;
 }
 function statusCounts(orders) {
   return orders.reduce((counts, order) => {
     counts[order.status] = (counts[order.status] || 0) + 1;
     return counts;
-  }, {in_transit: 0, completed: 0});
+  }, {in_transit: 0, ready_for_pickup: 0, completed: 0});
 }
 
-function orderCard(order, client) {
-  const lines = order.items.map(item => `<div class="order-column">
-      <small>${esc(item.supplier || 'Поставщик не указан')}</small>
-      <span class="order-item-name">${esc(item.name)}</span>
+function orderCard(order, client, inCompletedSection) {
+  const previewCount = 3;
+  const remaining = order.items.length - previewCount;
+  const moreLabel = `+ ещё ${remaining} ${plural(remaining, ['позиция', 'позиции', 'позиций'])}`;
+  const lines = order.items.map((item, index) => {
+    const name = esc(item.name);
+    return `<li class="order-item"${index >= previewCount ? ' data-extra-order-item hidden' : ''}>
+      <div class="order-item-description">
+        <small>${esc(item.supplier || 'Поставщик не указан')}</small>
+        <span class="order-item-name" title="${name}">${name}</span>
+      </div>
       <strong>${esc(item.quantity)} шт. × ${money(item.unit_price)} ₽</strong>
-    </div>`);
+    </li>`;
+  });
+  const fallback = esc(order.comment || 'Содержимое не указано');
   const contents = lines.length ? lines.join('')
-    : `<div class="order-column"><span class="order-item-name">${esc(order.comment || 'Содержимое не указано')}</span></div>`;
-  return `<article class="order-ticket${lines.length > 1 ? ' order-wide' : ''}" data-order-ticket="${order.id}">
+    : `<li class="order-item"><span class="order-item-name" title="${fallback}">${fallback}</span></li>`;
+  const editable = canEditBranch(order.branch_id);
+  return `<article class="order-ticket" data-order-ticket="${order.id}">
     <header>
       <div class="ticket-title">
-        <button type="button" data-order-id="${order.id}" aria-label="Открыть заказ №${order.id}">Заказ №${order.id} ↗</button>
+        <button type="button" data-order-id="${order.id}" aria-label="Открыть заказ №${order.id}">Заказ №${order.id}</button>
         <span class="ticket-date">${esc(shortDate(order.created_at))}</span>
         ${branchLabel(order.branch_id) ? `<span class="branch-tag">${esc(branchLabel(order.branch_id))}</span>` : ''}
       </div>
-      ${canEditBranch(order.branch_id) ? `<div class="status-switch" role="group" aria-label="Статус заказа №${order.id}">${Object.entries(orderStatus)
-        .map(([value, label]) => `<button type="button" data-set-status="${value}" aria-pressed="${order.status === value}">${label}</button>`).join('')}</div>` : ''}
+      <div class="status-switch order-actions" role="group" aria-label="Действия заказа №${order.id}">
+        <button type="button" data-print-order="${order.id}" aria-label="Печать заказа №${order.id}">Печать</button>
+        ${Object.entries(orderStatus).map(([value, label]) => `<button type="button" data-set-status="${value}" aria-pressed="${order.status === value}"${editable ? '' : ' disabled'}>${label}</button>`).join('')}
+      </div>
+      ${inCompletedSection && editable ? `<button type="button" class="ghost-action danger-action order-delete" data-delete-order="${order.id}">Удалить заказ</button>` : ''}
     </header>
-    <div class="order-columns" tabindex="0" aria-label="Содержимое заказа">${contents}</div>
+    <div class="ticket-contents">
+      <ul class="ticket-items" id="order-items-${order.id}" aria-label="Содержимое заказа">${contents}</ul>
+      ${remaining > 0 ? `<button type="button" class="order-more" data-order-more="${moreLabel}" aria-expanded="false" aria-controls="order-items-${order.id}">${moreLabel}</button>` : ''}
+    </div>
     <footer>
-      <strong>${esc(client?.phone || 'Телефон не указан')}</strong>
+      <span class="ticket-phone${order.phone_marked ? ' is-faded' : ''}">
+        <strong>${esc(client?.phone || 'Телефон не указан')}</strong>
+        ${editable ? `<button type="button" class="phone-flag${order.phone_marked ? ' checked' : ''}" data-phone-flag="${order.id}" aria-pressed="${order.phone_marked ? 'true' : 'false'}" title="Пометить телефон (номер станет полупрозрачным)" aria-label="Галочка у телефона заказа №${order.id}">✓</button>` : ''}
+      </span>
       <div class="ticket-client">
         <span>${esc(client?.name || 'Клиент не указан')}</span>
         ${client?.code ? `<button type="button" class="client-link" data-client-card="${order.client_id}" aria-label="Открыть клиента ${esc(client.code)}">${esc(client.code)}</button>` : ''}
       </div>
-      <small>Остаток ${money(order.remainder)} ₽</small>
+      <div class="ticket-totals">
+        <small>Остаток ${money(order.remainder)} ₽</small>
+        ${order.expected_receive_date ? `<span class="ticket-receive-date">Ориентировочно до ${esc(receiveDateLabel(order.expected_receive_date))}</span>` : ''}
+      </div>
     </footer>
   </article>`;
+}
+
+function showOrderPrint(order) {
+  for (const existing of document.querySelectorAll('dialog.print-dialog')) {
+    existing.close();
+    existing.remove();
+  }
+  const dialog = document.createElement('dialog');
+  dialog.className = 'print-dialog order-print-dialog';
+  dialog.setAttribute('aria-labelledby', 'printTitle');
+  const sourceItems = order.items.length ? order.items : [{name:order.comment || '', quantity:1, unit_price:'0'}];
+  const printMoney = value => (Number(value) || 0).toLocaleString('ru-RU', {minimumFractionDigits:2, maximumFractionDigits:2});
+  const printHeader = () => `<header class="print-header">
+    <img class="print-logo" src="assets/logo.png" alt="АлАвто">
+    <div class="print-company"><strong>Заказ №${order.id}</strong><span>тел: (8652) 58-06-41</span></div>
+    <div class="print-meta"><time>${esc(dateLabel(order.created_at))}</time></div>
+  </header>`;
+  const printSignatures = () => `<footer class="print-signatures">
+    <div class="print-issued"><span class="print-signature-line">Подпись <i></i></span><span>Выдал: <b>Алгачян А.В.</b></span></div>
+  </footer>`;
+  const noteRows = () => Array.from({length:3}, () => '<tr class="print-note-row"><td colspan="5">&nbsp;</td><td class="print-row-actions"></td></tr>').join('');
+  const printLine = (item = {}, index = 0) => {
+    const quantity = item.quantity ?? 1;
+    const price = item.unit_price ?? '0';
+    const sum = Number(quantity || 0) * Number(price || 0);
+    return `<tr data-print-item>
+      <td class="print-row-number">${index + 1}</td>
+      <td><textarea name="print_item_name" class="print-item-name" rows="1" maxlength="300" aria-label="Наименование позиции">${esc(item.name || '')}</textarea></td>
+      <td><input name="print_quantity" type="number" min="1" max="999" step="1" value="${esc(quantity)}" aria-label="Количество"></td>
+      <td><input name="print_unit_price" type="number" min="0" max="9999999999.99" step="0.01" inputmode="decimal" value="${esc(price)}" aria-label="Цена за штуку"></td>
+      <td data-print-sum>${money(sum)} ₽</td>
+      <td class="print-row-actions"><button type="button" data-print-remove-item aria-label="Удалить позицию">×</button></td>
+    </tr>`;
+  };
+  const tableHead = '<thead><tr><th>№</th><th>Наименование</th><th>К-во</th><th>Цена, ₽</th><th>Сумма, ₽</th><th class="print-row-actions"></th></tr></thead>';
+  dialog.innerHTML = `<div class="print-toolbar">
+    <div><h2 id="printTitle">Печать заказа №${order.id}</h2><p>Можно изменить позиции перед отправкой на печать.</p></div>
+    <div class="print-toolbar-actions"><button type="button" class="ghost-action" data-close-print>Закрыть</button><button type="button" class="primary-action" data-print-document>Печать / PDF</button></div>
+  </div>
+  <div class="print-edit-actions" aria-label="Добавление позиций">
+    <button type="button" class="ghost-action" data-print-add-item>+ Добавить позицию</button>
+  </div>
+  <form class="print-form" data-print-form>
+    <article class="print-sheet">
+      <section class="print-copy">
+        <div class="print-copy-content">
+          ${printHeader()}
+          <table class="print-items">${tableHead}<tbody>${sourceItems.map((item, index) => printLine(item, index)).join('')}${noteRows()}</tbody></table>
+          <div class="print-bottom">
+            <section class="print-totals">
+              <label>Итого, ₽<input name="print_total" type="number" min="0" max="9999999999.99" step="0.01" inputmode="decimal" value="${esc(order.total_amount ?? '0')}" required><strong class="print-formatted-total" data-print-total></strong></label>
+              <label>Задаток, ₽<input name="print_deposit" type="number" min="0" max="9999999999.99" step="0.01" inputmode="decimal" value="${esc(order.deposit ?? '0')}" required><strong class="print-formatted-total" data-print-deposit></strong></label>
+              <div>Остаток, ₽<strong data-print-remainder>0 ₽</strong></div>
+            </section>
+            ${printSignatures()}
+          </div>
+        </div>
+      </section>
+    </article>
+  </form>`;
+  document.body.append(dialog);
+  const form = dialog.querySelector('[data-print-form]');
+  const itemsHost = form.querySelector('.print-copy .print-items tbody');
+  const total = form.querySelector('[name=print_total]');
+  const deposit = form.querySelector('[name=print_deposit]');
+  const resizeName = field => { field.style.height = 'auto'; field.style.height = Math.max(22, field.scrollHeight) + 'px'; };
+  const fitCopy = () => {
+    const copy = form.querySelector('.print-copy');
+    const content = copy.querySelector('.print-copy-content');
+    content.style.transform = '';
+    content.style.width = '100%';
+    const styles = getComputedStyle(copy);
+    const available = copy.clientHeight - parseFloat(styles.paddingTop) - parseFloat(styles.paddingBottom);
+    const needed = content.scrollHeight;
+    if (needed > available + 1) {
+      const ratio = available / needed;
+      content.style.width = `${100 / ratio}%`;
+      content.style.transformOrigin = 'top left';
+      content.style.transform = `scale(${ratio})`;
+    }
+  };
+  const recalc = (updateTotal = true) => {
+    let sum = 0;
+    const rows = [...itemsHost.querySelectorAll('[data-print-item]')];
+    rows.forEach((row, index) => {
+      const quantity = Number(row.querySelector('[name=print_quantity]').value) || 0;
+      const price = Number(row.querySelector('[name=print_unit_price]').value) || 0;
+      const lineSum = quantity * price;
+      sum += lineSum;
+      row.querySelector('.print-row-number').textContent = index + 1;
+      row.querySelector('[data-print-sum]').textContent = money(lineSum) + ' ₽';
+    });
+    if (updateTotal && !total.dataset.manual) total.value = sum ? sum.toFixed(2) : '';
+    form.querySelector('[data-print-total]').textContent = printMoney(total.value) + ' ₽';
+    form.querySelector('[data-print-deposit]').textContent = printMoney(deposit.value) + ' ₽';
+    form.querySelector('[data-print-remainder]').textContent = money(Math.max(0, (Number(total.value) || 0) - (Number(deposit.value) || 0))) + ' ₽';
+    fitCopy();
+  };
+  const initialSum = sourceItems.reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.unit_price || 0), 0);
+  total.dataset.manual = Math.round(Number(order.total_amount || 0) * 100) === Math.round(initialSum * 100) ? '' : 'true';
+  total.oninput = () => { total.dataset.manual = total.value === '' ? '' : 'true'; recalc(false); };
+  deposit.oninput = () => recalc(false);
+  itemsHost.addEventListener('input', event => {
+    if (event.target.name === 'print_item_name') resizeName(event.target);
+    if (['print_quantity', 'print_unit_price'].includes(event.target.name)) recalc();
+    else if (event.target.name === 'print_item_name') fitCopy();
+  });
+  itemsHost.addEventListener('click', event => {
+    const remove = event.target.closest('[data-print-remove-item]');
+    if (!remove) return;
+    const row = remove.closest('[data-print-item]');
+    if (itemsHost.querySelectorAll('[data-print-item]').length === 1) {
+      row.outerHTML = printLine();
+      resizeName(itemsHost.querySelector('[name=print_item_name]'));
+    } else row.remove();
+    recalc();
+  });
+  dialog.querySelector('[data-print-add-item]').onclick = () => {
+    const firstNote = itemsHost.querySelector('.print-note-row');
+    if (firstNote) firstNote.insertAdjacentHTML('beforebegin', printLine({quantity:1, unit_price:'0'}));
+    else itemsHost.insertAdjacentHTML('beforeend', printLine({quantity:1, unit_price:'0'}));
+    const name = [...itemsHost.querySelectorAll('[data-print-item]')].at(-1).querySelector('[name=print_item_name]');
+    resizeName(name);
+    name.focus();
+    recalc();
+  };
+  const beforePrint = () => {
+    for (const field of form.querySelectorAll('[name=print_item_name]')) resizeName(field);
+    recalc(false);
+    fitCopy();
+  };
+  window.addEventListener('beforeprint', beforePrint);
+  window.addEventListener('resize', fitCopy);
+  const cleanup = () => {
+    window.removeEventListener('beforeprint', beforePrint);
+    window.removeEventListener('resize', fitCopy);
+    dialog.remove();
+  };
+  dialog.addEventListener('close', cleanup);
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) {
+      dialog.close();
+      cleanup();
+    }
+  });
+  dialog.querySelector('[data-close-print]').onclick = () => {
+    dialog.close();
+    cleanup();
+  };
+  dialog.querySelector('[data-print-document]').onclick = () => { beforePrint(); window.print(); };
+  form.onsubmit = event => event.preventDefault();
+  dialog.showModal();
+  for (const field of form.querySelectorAll('[name=print_item_name]')) resizeName(field);
+  recalc(false);
+  requestAnimationFrame(fitCopy);
+  dialog.querySelector('[data-close-print]').focus({preventScroll:true});
+  dialog.scrollTop = 0;
 }
 
 async function ordersView(revision) {
@@ -549,31 +772,105 @@ async function ordersView(revision) {
     if (revision !== workspaceRevision) return;
     const people = new Map(clients.map(client => [client.id, client]));
     employeeContent.innerHTML = `<div class="section-heading workspace-heading"><h1>Заказы</h1></div>
-      <div id="orderTabs"></div><div id="formHost"></div>
+      <label class="field client-search">Поиск<input id="orderSearch" type="search" placeholder="ID, клиент или содержимое заказа" autocomplete="off"></label>
+      <div id="orderTabs"></div><div id="branchTabs"></div><div id="formHost"></div>
       <div class="order-board" id="orderBoard"><button type="button" id="newOrder" class="order-new"><b aria-hidden="true">＋</b>Новый заказ</button></div>
       <p class="empty-state" id="orderEmpty" hidden>В этом статусе заказов пока нет.</p>`;
     const board = employeeContent.querySelector('#orderBoard');
     const tabs = employeeContent.querySelector('#orderTabs');
+    const search = employeeContent.querySelector('#orderSearch');
     const empty = employeeContent.querySelector('#orderEmpty');
     const newOrder = board.querySelector('#newOrder');
+    const branchTabsHost = employeeContent.querySelector('#branchTabs');
+    function branchTabsMarkup(statusOrders) {
+      const counts = statusOrders.reduce((map, order) => {
+        map[order.branch_id] = (map[order.branch_id] || 0) + 1;
+        return map;
+      }, {});
+      const tabsList = [{id:'', label:'Все заказы'}, ...state.branches.map(branch => ({id:String(branch.id), label:branch.name}))];
+      return `<div class="catalog-sources order-branch-tabs" role="group" aria-label="Филиал заказа">${tabsList.map(tab =>
+        `<button type="button" data-branch-filter="${tab.id}" aria-pressed="${String(orderBranchFilter) === tab.id}">${esc(tab.label)} <span class="tab-count">${tab.id === '' ? statusOrders.length : (counts[tab.id] || 0)}</span></button>`).join('')}</div>`;
+    }
+    const searchTerm = () => search.value.trim().toLocaleLowerCase('ru-RU').replace(/^№\s*/, '');
+    let searchStatus = '';
     function render() {
-      tabs.innerHTML = statusTabs(statusCounts(orders));
+      const term = searchTerm();
+      const activeStatus = term ? searchStatus : orderStatusFilter;
+      const matching = term ? orders.filter(order => [
+        order.id, people.get(order.client_id)?.name, order.comment, ...order.items.map(item => item.name)
+      ].some(value => String(value ?? '').toLocaleLowerCase('ru-RU').includes(term))) : orders;
+      tabs.innerHTML = statusTabs(statusCounts(matching), activeStatus, Boolean(term));
+      const statusMatching = activeStatus ? matching.filter(order => order.status === activeStatus) : matching;
+      branchTabsHost.innerHTML = branchTabsMarkup(statusMatching);
       board.querySelectorAll('.order-ticket').forEach(node => node.remove());
-      const visible = orders.filter(order => order.status === orderStatusFilter);
-      newOrder.insertAdjacentHTML('afterend', visible.map(order => orderCard(order, people.get(order.client_id))).join(''));
+      const visible = statusMatching.filter(order => orderBranchFilter === '' || String(order.branch_id) === String(orderBranchFilter))
+        .sort((left, right) => right.id - left.id);
+      newOrder.insertAdjacentHTML('afterend', visible.map(order => orderCard(order, people.get(order.client_id), activeStatus === 'completed')).join(''));
       empty.hidden = visible.length > 0;
+      empty.textContent = term ? 'По запросу заказы не найдены.' : 'В этом статусе заказов пока нет.';
     }
     newOrder.onclick = () => orderForm(null, clients, revision);
+    search.oninput = () => { searchStatus = ''; render(); };
     window.onClientsUpdated = render;
     tabs.onclick = event => {
       const button = event.target.closest('[data-status-filter]');
-      if (!button || button.dataset.statusFilter === orderStatusFilter) return;
-      orderStatusFilter = button.dataset.statusFilter;
+      if (!button) return;
+      if (searchTerm()) searchStatus = button.dataset.statusFilter;
+      else orderStatusFilter = button.dataset.statusFilter;
+      render();
+    };
+    branchTabsHost.onclick = event => {
+      const button = event.target.closest('[data-branch-filter]');
+      if (!button || button.dataset.branchFilter === String(orderBranchFilter)) return;
+      orderBranchFilter = button.dataset.branchFilter;
       render();
     };
     board.onclick = event => {
-      const toggle = event.target.closest('[data-set-status]');
       const ticket = event.target.closest('[data-order-ticket]');
+      const more = event.target.closest('[data-order-more]');
+      if (more && ticket) {
+        const expanded = more.getAttribute('aria-expanded') === 'true';
+        for (const item of ticket.querySelectorAll('[data-extra-order-item]')) item.hidden = expanded;
+        more.setAttribute('aria-expanded', String(!expanded));
+        more.textContent = expanded ? more.dataset.orderMore : 'Свернуть позиции';
+        return;
+      }
+      const remove = event.target.closest('[data-delete-order]');
+      if (remove) {
+        const orderId = Number(remove.dataset.deleteOrder);
+        if (!confirm(`Удалить завершённый заказ №${orderId}?`)) return;
+        remove.disabled = true;
+        api('/orders/' + orderId, {method:'DELETE'})
+          .then(() => {
+            const index = orders.findIndex(order => order.id === orderId);
+            if (index >= 0) orders.splice(index, 1);
+            render();
+            message(`Заказ №${orderId} удалён.`, 'success');
+          })
+          .catch(error => { remove.disabled = false; message(error.message); });
+        return;
+      }
+      const printButton = event.target.closest('[data-print-order]');
+      if (printButton) {
+        const order = orders.find(order => order.id === Number(printButton.dataset.printOrder));
+        if (order) showOrderPrint(order);
+        return;
+      }
+      const phoneFlag = event.target.closest('[data-phone-flag]');
+      if (phoneFlag && ticket) {
+        const orderId = Number(phoneFlag.dataset.phoneFlag);
+        const current = orders.find(order => order.id === orderId);
+        if (!current) return;
+        api(`/orders/${orderId}/phone-flag`, {method:'PATCH', body: JSON.stringify({value: !current.phone_marked})})
+          .then(updated => {
+            const index = orders.findIndex(order => order.id === orderId);
+            if (index >= 0) orders[index] = updated;
+            render();
+          })
+          .catch(error => message(error.message));
+        return;
+      }
+      const toggle = event.target.closest('[data-set-status]');
       if (toggle && ticket) {
         const orderId = Number(ticket.dataset.orderTicket);
         const next = toggle.dataset.setStatus;
@@ -588,22 +885,24 @@ async function ordersView(revision) {
           .catch(error => { message(error.message); render(); });
         return;
       }
-      const open = event.target.closest('[data-order-id]');
-      if (open) {
-        const order = orders.find(order => order.id === Number(open.dataset.orderId));
-        if (order && !canEditBranch(order.branch_id)) {
-          message('Этот заказ создан в другом филиале — доступен только для просмотра.');
-        }
-        orderForm(null, clients, revision, order);
+      const clientButton = event.target.closest('[data-client-card]');
+      if (clientButton) {
+        showClientCard(people.get(Number(clientButton.dataset.clientCard)), revision, clients);
         return;
       }
-      const clientButton = event.target.closest('[data-client-card]');
-      if (clientButton) showClientCard(people.get(Number(clientButton.dataset.clientCard)), revision, clients);
+      const open = event.target.closest('[data-order-id]');
+      if (ticket && (open || !event.target.closest('a, button, input, select, textarea, label'))) {
+        const order = orders.find(order => order.id === Number(ticket.dataset.orderTicket));
+        if (order) orderForm(null, clients, revision, order);
+      }
     };
     render();
     if (state.selected) {
       orderForm(state.selected, clients, revision);
       state.selected = null;
+    } else {
+      // Кабинет открывается сразу на списке заказов.
+      requestAnimationFrame(() => board.scrollIntoView({block:'start'}));
     }
   } catch (error) {
     workspaceError(error, revision);
@@ -618,12 +917,12 @@ async function employeesView(revision) {
       <button type="button" class="primary-action" id="newEmployee">+ Сотрудник</button></div>
       <div id="formHost"></div>
       <div class="employee-board">${users.map(user => employeeCard(user)).join('')}</div>`;
-    employeeContent.querySelector('#newEmployee').onclick = () => employeeForm(revision, null, users);
+    employeeContent.querySelector('#newEmployee').onclick = () => employeeForm(revision, null);
     const board = employeeContent.querySelector('.employee-board');
     board.onclick = event => {
       const edit = event.target.closest('[data-edit-user]');
       if (edit) {
-        employeeForm(revision, users.find(user => user.id === Number(edit.dataset.editUser)), users);
+        employeeForm(revision, users.find(user => user.id === Number(edit.dataset.editUser)));
         return;
       }
       const remove = event.target.closest('[data-delete-user]');
@@ -652,7 +951,7 @@ function employeeCard(user) {
   </article>`;
 }
 
-function employeeForm(revision, user = null, users = []) {
+function employeeForm(revision, user = null) {
   const host = document.getElementById('formHost');
   const branchOptions = state.branches.map(branch =>
     `<option value="${branch.id}" ${user?.branch_id === branch.id ? 'selected' : ''}>${esc(branch.name)}</option>`).join('');
@@ -695,10 +994,17 @@ async function suppliersView(revision) {
         <button type="button" class="primary-action" id="newSupplier">+ Поставщик</button></div>
       <div id="formHost"></div>
       <div class="order-board supplier-board" id="supplierBoard">${suppliers.map(supplier => supplierCard(supplier, admin)).join('')}</div>
-      <p class="notice supplier-hint">Excel: .xls, .xlsx, .xlsm — колонки находятся по заголовкам, размер берётся из наименования. Остатки по API: <b>POST /api/ingest/{код}</b> с заголовком <b>X-API-Key</b>.</p>`;
+      <p class="notice supplier-hint">Excel: .xls, .xlsx, .xlsm — колонки находятся по заголовкам, размер берётся из наименования; диски распознаются по «R» и разболтовке (7.5 R18 5x112). Остатки по API: <b>POST /api/ingest/{код}</b> с заголовком <b>X-API-Key</b>.</p>`;
     const board = employeeContent.querySelector('#supplierBoard');
     employeeContent.querySelector('#newSupplier').onclick = () => supplierForm(revision);
     board.onchange = event => {
+      const select = event.target.closest('[data-wheel-source]');
+      if (select) {
+        const card = select.closest('[data-supplier-id]');
+        const supplier = suppliers.find(item => item.id === Number(card.dataset.supplierId));
+        setSupplierWheelSource(supplier, select.value, revision);
+        return;
+      }
       const input = event.target.closest('[data-stock-file]');
       const card = input?.closest('[data-supplier-id]');
       if (!input?.files[0] || !card) return;
@@ -719,8 +1025,17 @@ async function suppliersView(revision) {
 }
 
 function supplierCard(supplier, admin) {
+  const tireVariant = Number(supplier.tire_variant);
+  const variantControl = tireVariant
+    ? `<span class="diameter">Шины: вариант ${tireVariant}</span>`
+    : (admin ? `<label class="field supplier-variant-field"><span class="eyebrow">Вариант дисков</span>
+        <select data-wheel-source="${supplier.id}">
+          <option value="">Без варианта</option>
+          ${wheelVariantNames.map((_, index) => `<option value="${index + 1}"${supplier.wheel_sources === index + 1 ? ' selected' : ''}>Вариант ${index + 1}</option>`).join('')}
+        </select></label>`
+      : (supplier.wheel_sources ? `<span class="diameter">Диски: вариант ${supplier.wheel_sources}</span>` : ''));
   return `<article class="order-ticket supplier-card" data-supplier-id="${supplier.id}">
-    <div class="card-line"><h3>${esc(supplier.name)}</h3>${supplier.variant ? `<span class="diameter">${esc(supplier.variant)}</span>` : ''}</div>
+    <div class="card-line"><h3>${esc(supplier.name)}</h3>${variantControl}</div>
     <label class="supplier-upload">
       <span class="eyebrow">Загрузить остатки из Excel</span>
       <input type="file" accept=".xls,.xlsx,.xlsm" data-stock-file>
@@ -731,6 +1046,17 @@ function supplierCard(supplier, admin) {
     </div>
     <p class="supplier-sync">${supplier.last_sync_at ? `Список от ${esc(dateLabel(supplier.last_sync_at))} · ${esc(supplier.last_rows_ok)} ${plural(supplier.last_rows_ok || 0, ['строка', 'строки', 'строк'])}` : 'Списков пока нет'}</p>
   </article>`;
+}
+
+async function setSupplierWheelSource(supplier, value, revision) {
+  try {
+    await api(`/suppliers/${supplier.id}/wheel-sources?wheel_sources=${value}`, {method: 'PUT'});
+    if (revision === workspaceRevision) suppliersView(revision);
+    message(value ? `«${supplier.name}» — вариант ${value} в каталоге дисков.` : `Вариант дисков снят: «${supplier.name}».`, 'success');
+  } catch (error) {
+    message(error.message);
+    suppliersView(revision);
+  }
 }
 
 async function previewSupplierStock(supplier, file, revision) {
@@ -745,9 +1071,10 @@ async function previewSupplierStock(supplier, file, revision) {
     host.innerHTML = `<form class="modal stock-preview" data-stock-preview>
       <h2>Проверка файла</h2>
       <p class="notice">${esc(supplier.name)} · ${esc(preview.filename || file.name)} · наценка ${money(supplier.markup_percent)}% · найдено колонок: ${esc(Object.keys(preview.columns || {}).length)}</p>
-      ${preview.valid_rows.length ? `<div class="workspace-table stock-table"><table class="data-table"><thead><tr><th>Стр.</th><th>Бренд</th><th>Наименование</th><th>Размер</th><th>Сезон</th><th>Цена поставщика</th><th>С наценкой</th><th>Ост.</th></tr></thead><tbody>${preview.valid_rows.map(row => `<tr>
-        <td>${esc(row.row)}</td><td>${esc(row.brand)}</td><td>${esc(row.model)}</td>
-        <td>${esc(row.width)}/${esc(row.profile)} R${esc(row.diameter)}</td><td>${esc(row.season)}</td>
+      ${preview.valid_rows.length ? `<div class="workspace-table stock-table"><table class="data-table"><thead><tr><th>Стр.</th><th>Тип</th><th>Бренд</th><th>Наименование</th><th>Размер</th><th>Сезон / разболтовка</th><th>Цена поставщика</th><th>С наценкой</th><th>Ост.</th></tr></thead><tbody>${preview.valid_rows.map(row => `<tr>
+        <td>${esc(row.row)}</td><td>${row.kind === 'wheel' ? 'Диск' : 'Шина'}</td><td>${esc(row.brand)}</td><td>${esc(row.model)}</td>
+        <td>${row.kind === 'wheel' ? `${esc(row.width)} R${esc(row.diameter)}` : `${esc(row.width)}/${esc(row.profile)} R${esc(row.diameter)}`}</td>
+        <td>${esc(row.kind === 'wheel' ? (row.bolt_pattern || '—') : row.season)}</td>
         <td>${money(row.price)} ₽</td><td>${money(Number(row.price) * (1 + Number(supplier.markup_percent) / 100))} ₽</td><td>${esc(row.stock)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="empty-state">Подходящих строк нет.</p>'}
       ${preview.errors.length ? `<div class="import-errors"><b>Ошибки (${preview.errors.length}):</b><ul>${preview.errors.map(error => `<li>строка ${esc(error.row)} — ${esc(error.message)}</li>`).join('')}</ul></div>` : ''}
       <p class="form-error" role="alert" hidden></p>
@@ -863,7 +1190,7 @@ function clientCardMarkup(client, orders) {
   </div>`;
 }
 
-function renderClientCard(dialog, client, orders, revision, request, clients) {
+function renderClientCard(dialog, client, orders, revision, clients) {
   dialog.innerHTML = clientCardMarkup(client, orders);
   const form = dialog.querySelector('[data-client-form]');
   const identityName = dialog.querySelector('.client-identity h2');
@@ -878,7 +1205,7 @@ function renderClientCard(dialog, client, orders, revision, request, clients) {
       if (shared) Object.assign(shared, updated);
       if (typeof window.onClientsUpdated === 'function') window.onClientsUpdated();
       message('Клиент обновлён.', 'success');
-      renderClientCard(dialog, updated, orders, revision, request, clients);
+      renderClientCard(dialog, updated, orders, revision, clients);
     } catch (error) {
       box.textContent = error.message;
       box.hidden = false;
@@ -897,7 +1224,7 @@ function renderClientCard(dialog, client, orders, revision, request, clients) {
         if (shared) Object.assign(shared, updated);
         if (typeof window.onClientsUpdated === 'function') window.onClientsUpdated();
         message(`Филиал клиента изменён на «${branchLabel(updated.branch_id)}».`, 'success');
-        renderClientCard(dialog, updated, orders, revision, request, clients);
+        renderClientCard(dialog, updated, orders, revision, clients);
       } catch (error) {
         message(error.message);
       }
@@ -907,10 +1234,10 @@ function renderClientCard(dialog, client, orders, revision, request, clients) {
     dialog.close();
     orderForm(null, clients, revision, null, client.id);
   };
-  bindClientHistory(dialog, orders, revision, request, clients);
+  bindClientHistory(dialog, orders, revision, clients);
 }
 
-function bindClientHistory(dialog, orders, revision, request, clients) {
+function bindClientHistory(dialog, orders, revision, clients) {
   for (const row of dialog.querySelectorAll('[data-order-row]')) {
     row.onclick = () => {
       const order = (orders || []).find(item => item.id === Number(row.dataset.orderRow));
@@ -931,7 +1258,7 @@ async function showClientCard(client, revision, clients = null) {
   dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
   dialog.addEventListener('close', () => { if (request === clientCardRequest) ++clientCardRequest; dialog.remove(); });
   document.body.append(dialog);
-  renderClientCard(dialog, client, null, revision, request, clients);
+  renderClientCard(dialog, client, null, revision, clients);
   dialog.showModal();
   let orders = null;
   try {
@@ -947,31 +1274,25 @@ async function showClientCard(client, revision, clients = null) {
   }
   dialog.querySelector('.client-facts').outerHTML = clientFactsMarkup(orders);
   dialog.querySelector('.client-history').outerHTML = clientHistoryMarkup(orders);
-  bindClientHistory(dialog, orders, revision, request, clients);
+  bindClientHistory(dialog, orders, revision, clients);
 }
 
 async function clientsView(revision) {
   try {
-    const [clients, orders, branches] = await Promise.all([api('/clients'), api('/orders'), ensureBranches()]);
+    const [clients, orders] = await Promise.all([api('/clients'), api('/orders')]);
     if (revision !== workspaceRevision) return;
     const counts = orders.reduce((map, order) => { map[order.client_id] = (map[order.client_id] || 0) + 1; return map; }, {});
-    const admin = isAdmin();
-    let branchFilter = state.clientBranchFilter ?? '';
     employeeContent.innerHTML = `<div class="section-heading workspace-heading"><h1>Клиенты</h1>
         <button type="button" class="primary-action" id="newClient">+ Клиент</button></div>
-      ${admin ? `<div class="catalog-sources client-branch-tabs" role="group" aria-label="База клиентов">
-        <button type="button" data-branch-filter="" aria-pressed="${branchFilter === ''}">Все базы</button>
-        ${branches.map(branch => `<button type="button" data-branch-filter="${branch.id}" aria-pressed="${String(branch.id) === String(branchFilter)}">${esc(branch.name)}</button>`).join('')}
-      </div>` : ''}
+      <p class="notice client-base-note">База клиентов общая для обоих филиалов.</p>
       <label class="field client-search">Поиск<input id="clientSearch" type="search" placeholder="Имя, телефон или ID" autocomplete="off"></label>
       <div id="formHost"></div><div class="client-card-grid" id="clientGrid"><p class="empty-state">Клиенты не найдены.</p></div>`;
     const grid = employeeContent.querySelector('#clientGrid');
     const search = employeeContent.querySelector('#clientSearch');
     function render() {
       const term = search.value.trim().toLowerCase();
-      const visible = clients.filter(client => (branchFilter === '' || String(client.branch_id) === String(branchFilter))
-        && (!term || [client.name, client.phone, client.code, client.note]
-        .some(value => String(value || '').toLowerCase().includes(term))));
+      const visible = clients.filter(client => !term || [client.name, client.phone, client.code, client.note]
+        .some(value => String(value || '').toLowerCase().includes(term)));
       grid.innerHTML = visible.length
         ? visible.map(client => clientTile(client, counts[client.id] || 0)).join('')
         : '<p class="empty-state">Клиенты не найдены.</p>';
@@ -979,16 +1300,6 @@ async function clientsView(revision) {
     search.oninput = render;
     window.onClientsUpdated = render;
     render();
-    if (admin) employeeContent.querySelector('.client-branch-tabs').onclick = event => {
-      const button = event.target.closest('[data-branch-filter]');
-      if (!button) return;
-      branchFilter = button.dataset.branchFilter;
-      state.clientBranchFilter = branchFilter;
-      for (const option of employeeContent.querySelectorAll('[data-branch-filter]')) {
-        option.setAttribute('aria-pressed', String(option.dataset.branchFilter === branchFilter));
-      }
-      render();
-    };
     employeeContent.querySelector('#newClient').onclick = () => clientForm(revision);
     grid.onclick = event => {
       const remove = event.target.closest('[data-delete-client]');
@@ -1017,7 +1328,11 @@ async function clientsView(revision) {
         return;
       }
       const button = event.target.closest('[data-client-card]');
-      if (button) showClientCard(clients.find(client => client.id === Number(button.dataset.clientCard)), revision, clients);
+      const tile = event.target.closest('[data-client-tile]');
+      if (button || (tile && !event.target.closest('a, button, input, select, textarea, label'))) {
+        const clientId = Number(button ? button.dataset.clientCard : tile.dataset.clientTile);
+        showClientCard(clients.find(client => client.id === clientId), revision, clients);
+      }
     };
   } catch (error) {
     workspaceError(error, revision);
@@ -1070,7 +1385,599 @@ async function showClientOrders(client, revision, clients = null) {
     return;
   }
   dialog.querySelector('.client-history').outerHTML = clientHistoryMarkup(orders);
-  bindClientHistory(dialog, orders, revision, request, clients);
+  bindClientHistory(dialog, orders, revision, clients);
+}
+
+async function storageView(revision) {
+  try {
+    const [clients, records] = await Promise.all([api('/clients'), api('/tire-storage')]);
+    if (revision !== workspaceRevision) return;
+    const clientById = Object.fromEntries(clients.map(client => [client.id, client]));
+    employeeContent.innerHTML = `<div class="section-heading workspace-heading"><h1>Хранение шин</h1>
+        <button type="button" class="primary-action" id="newStorage">+ Запись</button></div>
+      <div class="catalog-sources order-status-tabs" role="group" aria-label="Статус хранения">
+        <button type="button" data-storage-filter="" aria-pressed="${storageStatusFilter === ''}">Все <span class="tab-count">${records.length}</span></button>
+        ${Object.entries(storageStatus).map(([value, label]) => `<button type="button" data-storage-filter="${value}" aria-pressed="${storageStatusFilter === value}">${label} <span class="tab-count">${records.filter(record => record.status === value).length}</span></button>`).join('')}
+      </div>
+      <label class="field client-search">Поиск<input id="storageSearch" type="search" placeholder="Клиент, авто или комплект" autocomplete="off"></label>
+      <div id="formHost"></div><div class="workspace-table" id="storageTable"></div>`;
+    const table = employeeContent.querySelector('#storageTable');
+    const search = employeeContent.querySelector('#storageSearch');
+    function clientLabel(record) {
+      const client = clientById[record.client_id];
+      return client ? (client.code || client.name) : '—';
+    }
+    function render() {
+      const term = search.value.trim().toLowerCase();
+      const visible = records.filter(record => {
+        if (storageStatusFilter && record.status !== storageStatusFilter) return false;
+        if (!term) return true;
+        const client = clientById[record.client_id];
+        return [record.car, record.tire_set, record.note, client?.name, client?.code, client?.phone]
+          .some(value => String(value || '').toLowerCase().includes(term));
+      });
+      table.innerHTML = visible.length
+        ? `<table class="data-table"><thead><tr><th>ID</th><th>Клиент</th><th>Авто</th><th>Комплект</th><th>Кол-во</th><th>Оплата</th><th>Принято</th><th>Выдано</th><th>Статус</th><th></th></tr></thead><tbody>${visible.map(record => `<tr>
+            <td>${record.id}</td>
+            <td><button type="button" class="client-link" data-storage-client="${record.client_id}" aria-label="Открыть клиента">${esc(clientLabel(record))}</button></td>
+            <td>${esc(record.car)}</td>
+            <td>${esc(record.tire_set)}</td>
+            <td>${record.quantity}</td>
+            <td>${Number(record.fee) ? `${Number(record.fee).toLocaleString('ru-RU')} ₽` : '—'}</td>
+            <td>${dateLabel(record.accepted_at)}</td>
+            <td>${record.issued_at ? dateLabel(record.issued_at) : '—'}</td>
+            <td><span class="storage-status storage-status-${record.status}">${storageStatus[record.status] || record.status}</span></td>
+            <td class="storage-actions">
+              <button type="button" class="ghost-action" data-storage-print="${record.id}">Печать</button>
+              <button type="button" class="ghost-action" data-storage-toggle="${record.id}">${record.status === 'stored' ? 'Выдать' : 'Вернуть'}</button>
+              <button type="button" class="ghost-action" data-storage-edit="${record.id}" aria-label="Изменить запись">✎</button>
+              <button type="button" class="ghost-action" data-storage-delete="${record.id}" aria-label="Удалить запись">×</button>
+            </td></tr>`).join('')}</tbody></table>`
+        : '<p class="empty-state">Записей о хранении нет.</p>';
+    }
+    search.oninput = render;
+    render();
+    employeeContent.querySelectorAll('[data-storage-filter]').forEach(button => {
+      button.onclick = () => {
+        storageStatusFilter = button.dataset.storageFilter;
+        employeeContent.querySelectorAll('[data-storage-filter]').forEach(item =>
+          item.setAttribute('aria-pressed', String(item.dataset.storageFilter === storageStatusFilter)));
+        render();
+      };
+    });
+    employeeContent.querySelector('#newStorage').onclick = () => storageForm(revision, null, clients);
+    table.onclick = async event => {
+      const clientButton = event.target.closest('[data-storage-client]');
+      if (clientButton) {
+        const client = clients.find(item => item.id === Number(clientButton.dataset.storageClient));
+        if (client) showClientCard(client, revision, clients);
+        return;
+      }
+      const printButton = event.target.closest('[data-storage-print]');
+      if (printButton) {
+        const record = records.find(item => item.id === Number(printButton.dataset.storagePrint));
+        storagePrint(record, clientById[record.client_id]);
+        return;
+      }
+      const editButton = event.target.closest('[data-storage-edit]');
+      if (editButton) {
+        storageForm(revision, records.find(record => record.id === Number(editButton.dataset.storageEdit)), clients);
+        return;
+      }
+      const toggleButton = event.target.closest('[data-storage-toggle]');
+      if (toggleButton) {
+        const record = records.find(item => item.id === Number(toggleButton.dataset.storageToggle));
+        try {
+          await api(`/tire-storage/${record.id}/status`, {method:'PATCH', body:JSON.stringify({status: record.status === 'stored' ? 'returned' : 'stored'})});
+          message(record.status === 'stored' ? 'Комплект выдан клиенту.' : 'Комплект снова на хранении.', 'success');
+        } catch (error) { message(error.message); }
+        workspace();
+        return;
+      }
+      const deleteButton = event.target.closest('[data-storage-delete]');
+      if (deleteButton && confirm('Удалить запись о хранении?')) {
+        try {
+          await api(`/tire-storage/${deleteButton.dataset.storageDelete}`, {method:'DELETE'});
+          message('Запись удалена.', 'success');
+        } catch (error) { message(error.message); }
+        workspace();
+      }
+    };
+  } catch (error) {
+    workspaceError(error, revision);
+  }
+}
+
+// Дата по местному времени в формате ISO (ГГГГ-ММ-ДД) — для автоподстановки «сегодня».
+const localIsoDate = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const STORAGE_PHOTO_MAX_COUNT = 12;
+const STORAGE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+
+function setupStoragePhotos(form, record) {
+  const host = form.querySelector('[data-storage-photos]');
+  const input = form.querySelector('[name=storage_photos]');
+  const status = form.querySelector('[data-storage-photo-status]');
+  const pending = [];
+  const objectUrls = new Set();
+  let existingCount = 0;
+
+  const objectUrl = blob => {
+    const url = URL.createObjectURL(blob);
+    objectUrls.add(url);
+    return url;
+  };
+  const cleanup = () => {
+    for (const url of objectUrls) URL.revokeObjectURL(url);
+    objectUrls.clear();
+  };
+  const updateStatus = () => {
+    const total = existingCount + pending.length;
+    status.textContent = total
+      ? `Фотографий: ${total}${pending.length ? `, выбрано для загрузки: ${pending.length}` : ''}.`
+      : 'Можно выбрать несколько JPG, PNG или WebP до 10 МБ каждое.';
+  };
+  const openPhoto = img => {
+    if (!img.src) return;
+    const version = ++photoVersion;
+    photoTitle.textContent = img.alt;
+    photoFull.alt = img.alt;
+    photoFull.src = img.src;
+    photoStage.style.removeProperty('--view-width');
+    photoStage.style.removeProperty('--photo-ratio');
+    photoStage.classList.remove('cover-supplier-mark');
+    photoDialog.showModal();
+    img.decode().then(() => {
+      if (version !== photoVersion || !photoDialog.open) return;
+      photoStage.style.setProperty('--view-width', `${img.naturalWidth}px`);
+      photoStage.style.setProperty('--photo-ratio', img.naturalWidth / img.naturalHeight);
+    }).catch(() => {});
+  };
+  const existingCard = photo => {
+    const card = document.createElement('figure');
+    card.className = 'storage-photo';
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'storage-photo-open';
+    const img = document.createElement('img');
+    img.alt = photo.original_name;
+    img.loading = 'lazy';
+    open.append(img);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'storage-photo-remove';
+    remove.textContent = '×';
+    remove.title = 'Удалить фотографию';
+    remove.setAttribute('aria-label', `Удалить ${photo.original_name}`);
+    const caption = document.createElement('figcaption');
+    caption.textContent = photo.original_name;
+    card.append(open, remove, caption);
+    open.onclick = () => openPhoto(img);
+    remove.onclick = async () => {
+      if (!confirm(`Удалить фотографию «${photo.original_name}»?`)) return;
+      remove.disabled = true;
+      try {
+        await api(`/tire-storage/${record.id}/photos/${photo.id}`, {method:'DELETE'});
+        card.remove();
+        if (card.dataset.objectUrl) {
+          URL.revokeObjectURL(card.dataset.objectUrl);
+          objectUrls.delete(card.dataset.objectUrl);
+        }
+        existingCount = Math.max(0, existingCount - 1);
+        updateStatus();
+      } catch (error) {
+        message(error.message);
+        remove.disabled = false;
+      }
+    };
+    apiBlob(`/tire-storage/${record.id}/photos/${photo.id}/file`).then(blob => {
+      if (!card.isConnected) return;
+      const url = objectUrl(blob);
+      card.dataset.objectUrl = url;
+      img.src = url;
+    }).catch(() => {
+      img.alt = 'Не удалось загрузить фото';
+      card.classList.add('storage-photo-error');
+    });
+    return card;
+  };
+  const pendingCard = file => {
+    const card = document.createElement('figure');
+    card.className = 'storage-photo storage-photo-pending';
+    card.dataset.pendingPhoto = 'true';
+    const img = document.createElement('img');
+    img.alt = file.name;
+    const url = objectUrl(file);
+    img.src = url;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'storage-photo-remove';
+    remove.textContent = '×';
+    remove.title = 'Убрать из выбранных';
+    remove.setAttribute('aria-label', `Убрать ${file.name}`);
+    const caption = document.createElement('figcaption');
+    caption.textContent = file.name;
+    card.append(img, remove, caption);
+    remove.onclick = () => {
+      const index = pending.indexOf(file);
+      if (index >= 0) pending.splice(index, 1);
+      URL.revokeObjectURL(url);
+      objectUrls.delete(url);
+      card.remove();
+      updateStatus();
+    };
+    return card;
+  };
+  const renderPending = () => {
+    host.querySelectorAll('[data-pending-photo]').forEach(card => card.remove());
+    for (const file of pending) host.append(pendingCard(file));
+    updateStatus();
+  };
+  input.onchange = () => {
+    const files = [...input.files];
+    input.value = '';
+    if (!files.length) return;
+    const invalid = files.find(file => !['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > STORAGE_PHOTO_MAX_BYTES);
+    if (invalid) {
+      message('Выберите фотографии JPG, PNG или WebP размером до 10 МБ.');
+      return;
+    }
+    const available = Math.max(0, STORAGE_PHOTO_MAX_COUNT - existingCount - pending.length);
+    if (files.length > available) message(`К одной записи можно прикрепить не более ${STORAGE_PHOTO_MAX_COUNT} фотографий.`);
+    pending.push(...files.slice(0, available));
+    renderPending();
+  };
+
+  if (record) {
+    host.innerHTML = '<p class="empty-state">Загрузка фотографий…</p>';
+    api(`/tire-storage/${record.id}/photos`).then(photos => {
+      if (!host.isConnected) return;
+      host.replaceChildren();
+      existingCount = photos.length;
+      const available = Math.max(0, STORAGE_PHOTO_MAX_COUNT - existingCount);
+      if (pending.length > available) pending.splice(available);
+      if (!photos.length) host.innerHTML = '<p class="empty-state">Фотографий пока нет.</p>';
+      for (const photo of photos) host.append(existingCard(photo));
+      renderPending();
+    }).catch(error => {
+      if (!host.isConnected) return;
+      host.innerHTML = `<p class="empty-state">${esc(error.message)}</p>`;
+      updateStatus();
+    });
+  } else {
+    host.innerHTML = '<p class="empty-state">Фотографии появятся после сохранения записи.</p>';
+    updateStatus();
+  }
+
+  return {
+    hasPending: () => pending.length > 0,
+    uploadPending: async recordId => {
+      for (const file of [...pending]) {
+        const body = new FormData();
+        body.append('file', file);
+        await api(`/tire-storage/${recordId}/photos`, {method:'POST', body});
+        const index = pending.indexOf(file);
+        if (index >= 0) pending.splice(index, 1);
+      }
+    },
+    cleanup
+  };
+}
+
+function storageForm(revision, record, clients) {
+  const host = employeeContent.querySelector('#formHost');
+  const clientOptions = clients.map(client =>
+    `<option value="${client.id}" ${record?.client_id === client.id ? 'selected' : ''}>${esc(client.code || client.name)} · ${esc(client.phone)}</option>`).join('');
+  const today = localIsoDate();
+  const contractDateValue = record?.contract_date || today;
+  const actDateValue = record?.act_date || contractDateValue;
+  const periodFromValue = record?.period_from || contractDateValue;
+  const termHintText = record?.period_to
+    ? `Дата окончания: ${String(record.period_to).split('-').reverse().join('.')}`
+    : 'Выберите срок — дата окончания подставится в документы автоматически.';
+  host.innerHTML = `<form class="modal" id="storageForm"><h2>${record ? `Запись №${record.id}` : 'Новая запись хранения'}</h2>
+    <div class="form-fields">
+      <div class="field full client-picker">
+        <span class="field-label">Клиент *</span>
+        <div class="segmented" role="group" aria-label="Клиент">
+          <button type="button" data-client-mode="existing" aria-pressed="true">Из списка</button>
+          <button type="button" data-client-mode="new" aria-pressed="false">Новый клиент</button>
+        </div>
+        <div class="client-existing" data-client-existing>
+          <select name="client_id" aria-label="Клиент"><option value="">Выберите клиента</option>${clientOptions}</select>
+        </div>
+        <fieldset class="form-fields client-fields" data-client-new hidden disabled><legend>Новый клиент</legend>
+          <label class="field">ФИО и телефон *<input name="new_client" maxlength="180" placeholder="Например: Иванов Иван Иванович, +7 912 345-67-89"></label>
+        </fieldset>
+      </div>
+      <label class="field full">Авто *<input name="car" maxlength="160" required value="${esc(record?.car ?? '')}" placeholder="Например: Ford Focus 2, А123ВС26"></label>
+      <label class="field full">Размер *<input name="tire_set" maxlength="300" required value="${esc(record?.tire_set ?? '')}" placeholder="Например: 205/55 R16"></label>
+      <label class="field">Бренд шин *<input name="tire_brand" maxlength="120" required value="${esc(record?.tire_brand ?? '')}" placeholder="Например: Nokian"></label>
+      <label class="field">Год выпуска *<input name="prod_year" type="number" min="1950" max="2100" required value="${esc(record?.prod_year ?? '')}" placeholder="20**"></label>
+      <label class="field">Сезонность<input name="season" maxlength="64" value="${esc(record?.season ?? '')}" placeholder="Например: зимние, шипованные"></label>
+      <label class="field">Кол-во, шт *<input name="quantity" type="number" min="1" max="999" required value="${esc(record?.quantity ?? 4)}"></label>
+      <label class="field">Оплата, ₽<input name="fee" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(record?.fee ?? '')}"></label>
+      <fieldset class="field full status-field"><legend>Состояние</legend><div class="segmented">
+        <label class="tire-season-choice"><input type="radio" name="condition" value="new" ${(record?.condition || 'used') === 'new' ? 'checked' : ''}><span>Новые</span></label>
+        <label class="tire-season-choice"><input type="radio" name="condition" value="used" ${record?.condition === 'used' || !record ? 'checked' : ''}><span>Б.У.</span></label>
+      </div></fieldset>
+      <label class="field">Остаток протектора, мм<input name="tread_mm" type="number" inputmode="decimal" min="0" max="25" step="0.1" value="${esc(record?.tread_mm ?? '')}"></label>
+      <label class="field">Колпачки<input name="caps" maxlength="120" value="${esc(record?.caps ?? '')}" placeholder="Например: есть, 4 шт"></label>
+      <label class="field">Датчики давления<input name="sensors" maxlength="120" value="${esc(record?.sensors ?? '')}" placeholder="Например: есть"></label>
+      <label class="field full">Повреждения дисков<input name="disk_damage" maxlength="200" value="${esc(record?.disk_damage ?? '')}" placeholder="Пусто — если не обнаружены"></label>
+      <label class="field full">Повреждения шин<input name="tire_damage" maxlength="200" value="${esc(record?.tire_damage ?? '')}" placeholder="Пусто — если не обнаружены"></label>
+      <fieldset class="field full status-field"><legend>Документы</legend>
+        <div class="form-fields">
+          <label class="field">№ договора<input name="contract_no" maxlength="40" value="${esc(record?.contract_no ?? '')}"></label>
+          <label class="field">Дата договора (сегодня)<input name="contract_date" type="date" value="${esc(contractDateValue)}" readonly data-auto-date></label>
+          <label class="field">№ акта<input name="act_no" maxlength="40" value="${esc(record?.act_no ?? record?.contract_no ?? '')}"></label>
+          <label class="field">Дата акта (сегодня)<input name="act_date" type="date" value="${esc(actDateValue)}" readonly data-auto-date></label>
+          <label class="field">Хранение с (сегодня)<input name="period_from" type="date" value="${esc(periodFromValue)}" readonly data-auto-date></label>
+          <div class="field full storage-term-field">
+            <span class="field-label">Срок хранения *</span>
+            <div class="segmented storage-term" role="group" aria-label="Срок хранения">
+              <button type="button" data-storage-term="3" aria-pressed="false">+3 месяца</button>
+              <button type="button" data-storage-term="5" aria-pressed="false">+5 месяцев</button>
+              <button type="button" data-storage-term="7" aria-pressed="false">+7 месяцев</button>
+            </div>
+            <p class="field-hint" data-storage-term-hint>${esc(termHintText)}</p>
+            <input type="hidden" name="period_to" value="${esc(record?.period_to ?? '')}">
+          </div>
+        </div>
+      </fieldset>
+      <label class="field full">Примечание<textarea name="note" maxlength="2000" placeholder="Например: место А-12, колпаки в пакете сверху">${esc(record?.note ?? '')}</textarea></label>
+    </div>
+    <fieldset class="field full storage-photos-field">
+      <legend>Фотографии</legend>
+      <p class="field-hint">Только для сотрудников. В договор и акт не добавляются.</p>
+      <div class="storage-photos" data-storage-photos></div>
+      <input type="file" name="storage_photos" accept="image/jpeg,image/png,image/webp" multiple>
+      <p class="field-hint" data-storage-photo-status>Можно выбрать несколько JPG, PNG или WebP до 10 МБ каждое.</p>
+    </fieldset>
+    <p class="form-error" role="alert" hidden></p>
+    <div class="form-actions"><button type="button" class="ghost-action" data-close-storage>Отмена</button>
+      <button type="submit" class="primary-action">${record ? 'Сохранить изменения' : 'Принять на хранение'}</button>
+      ${record ? '<button type="button" class="primary-action" data-print-storage>Печать документов</button>' : ''}</div></form>`;
+  const form = host.querySelector('#storageForm');
+  const photos = setupStoragePhotos(form, record);
+  form.querySelector('[data-close-storage]').onclick = () => { photos.cleanup(); host.replaceChildren(); };
+  form.querySelectorAll('[data-client-mode]').forEach(button => {
+    button.onclick = () => {
+      form.querySelectorAll('[data-client-mode]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+      const isNew = button.dataset.clientMode === 'new';
+      form.querySelector('[data-client-existing]').hidden = isNew;
+      const fresh = form.querySelector('[data-client-new]');
+      fresh.hidden = !isNew;
+      fresh.disabled = !isNew;
+      form.querySelector('[name=client_id]').required = !isNew;
+      form.querySelector('[name=new_client]').required = isNew;
+    };
+  });
+  const printButton = form.querySelector('[data-print-storage]');
+  if (printButton) printButton.onclick = () => storagePrint(record, clients.find(item => item.id === record.client_id));
+  const periodFromInput = form.querySelector('[name=period_from]');
+  const periodToInput = form.querySelector('[name=period_to]');
+  const termHint = form.querySelector('[data-storage-term-hint]');
+  const addMonthsIso = (iso, months) => {
+    const [year, month, day] = iso.split('-').map(Number);
+    const anchor = new Date(year, month - 1 + months, 1);
+    const lastDay = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0).getDate();
+    anchor.setDate(Math.min(day, lastDay));
+    return `${anchor.getFullYear()}-${String(anchor.getMonth() + 1).padStart(2, '0')}-${String(anchor.getDate()).padStart(2, '0')}`;
+  };
+  form.querySelectorAll('[data-storage-term]').forEach(button => {
+    button.onclick = () => {
+      form.querySelectorAll('[data-storage-term]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+      const from = periodFromInput.value || localIsoDate();
+      const until = addMonthsIso(from, Number(button.dataset.storageTerm));
+      periodToInput.value = until;
+      termHint.textContent = `Дата окончания: ${until.split('-').reverse().join('.')}`;
+    };
+  });
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const values = new FormData(form);
+    let clientId = Number(values.get('client_id')) || null;
+    if (!form.querySelector('[data-client-new]').disabled) {
+      const fresh = String(values.get('new_client') || '').trim();
+      const match = fresh.match(/^(.*?)[,;\s]*((?:\+?\d[\d\s\-()]{8,}\d)|\d{5,})\s*$/);
+      if (!match) { message('Укажите ФИО и телефон нового клиента.'); return; }
+      try {
+        const created = await api('/clients', {method:'POST', body:JSON.stringify({name: match[1].trim(), phone: match[2]})});
+        clientId = created.id;
+      } catch (error) { message(error.message); return; }
+    }
+    if (!clientId) { message('Выберите клиента.'); return; }
+    if (!values.get('period_to')) { message('Выберите срок хранения: +3, +5 или +7 месяцев.'); return; }
+    const blank = name => { const value = values.get(name); return value === null ? null : String(value).trim() || null; };
+    const payload = {client_id: clientId, car: values.get('car').trim(), tire_set: values.get('tire_set').trim(),
+      quantity: Number(values.get('quantity')), fee: Number(values.get('fee') || 0), status: record?.status || 'stored',
+      note: blank('note'), tire_brand: blank('tire_brand'), prod_year: values.get('prod_year') ? Number(values.get('prod_year')) : null,
+      season: blank('season'), condition: values.get('condition'), tread_mm: values.get('tread_mm') ? Number(values.get('tread_mm')) : null,
+      caps: blank('caps'), sensors: blank('sensors'), disk_damage: blank('disk_damage'), tire_damage: blank('tire_damage'),
+      contract_no: blank('contract_no'), act_no: blank('act_no'),
+      contract_date: blank('contract_date'), act_date: blank('act_date'),
+      period_from: blank('period_from'), period_to: blank('period_to')};
+    if (form.dataset.saving) return;
+    form.dataset.saving = 'true';
+    const submit = form.querySelector('[type="submit"]');
+    const errorBox = form.querySelector('.form-error');
+    submit.disabled = true;
+    errorBox.hidden = true;
+    let photoError = null;
+    try {
+      const saved = await api(record ? `/tire-storage/${record.id}` : '/tire-storage', {method:record ? 'PUT' : 'POST', body:JSON.stringify(payload)});
+      if (photos.hasPending()) {
+        try { await photos.uploadPending(saved.id); }
+        catch (error) { photoError = error; }
+      }
+      photos.cleanup();
+      if (revision === workspaceRevision) workspace();
+      if (photoError) message(`Запись сохранена. Не удалось загрузить фотографии: ${photoError.message}`);
+      else message(record ? 'Изменения сохранены.' : 'Комплект принят на хранение.', 'success');
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.hidden = false;
+    } finally {
+      delete form.dataset.saving;
+      submit.disabled = false;
+    }
+  };
+}
+
+const storageMonths = ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
+
+function storageDocDate(value, placeholder) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return placeholder;
+  return `«${String(date.getDate()).padStart(2, '0')}» ${storageMonths[date.getMonth()]} ${date.getFullYear()} г.`;
+}
+
+function ruAmountWords(value) {
+  const n = Math.floor(Number(value) || 0);
+  const male = ['один','два','три','четыре','пять','шесть','семь','восемь','девять','десять','одиннадцать','двенадцать','тринадцать','четырнадцать','пятнадцать','шестнадцать','семнадцать','восемнадцать','девятнадцать'];
+  const female = ['одна','две','три','четыре','пять','шесть','семь','восемь','девять'];
+  const tens = ['','','двадцать','тридцать','сорок','пятьдесят','шестьдесят','семьдесят','восемьдесят','девяносто'];
+  const hundreds = ['','сто','двести','триста','четыреста','пятьсот','шестьсот','семьсот','восемьсот','девятьсот'];
+  function triplet(num, forms) {
+    const parts = [];
+    const h = Math.floor(num / 100), rest = num % 100;
+    if (h) parts.push(hundreds[h]);
+    if (rest >= 20) {
+      parts.push(tens[Math.floor(rest / 10)]);
+      if (rest % 10) parts.push(forms[rest % 10 - 1]);
+    } else if (rest) parts.push(forms[rest - 1]);
+    return parts.join(' ');
+  }
+  const plural = (count, forms) => {
+    const mod10 = count % 10, mod100 = count % 100;
+    return forms[(mod10 === 1 && mod100 !== 11) ? 0 : (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) ? 1 : 2];
+  };
+  if (n === 0) return 'ноль рублей';
+  const rubles = Math.floor(n);
+  const millions = Math.floor(rubles / 1000000);
+  const thousands = Math.floor((rubles % 1000000) / 1000);
+  const rest = rubles % 1000;
+  const words = [];
+  if (millions) words.push(triplet(millions, male), plural(millions, ['миллион','миллиона','миллионов']));
+  if (thousands) words.push(triplet(thousands, female), plural(thousands, ['тысяча','тысячи','тысяч']));
+  if (rest || !words.length) words.push(triplet(rest, male), plural(rest, ['рубль','рубля','рублей']));
+  return words.join(' ');
+}
+
+function storageDocWindow(title, subtitle, docsHtml) {
+  for (const existing of document.querySelectorAll('dialog.print-dialog')) { existing.close(); existing.remove(); }
+  const dialog = document.createElement('dialog');
+  dialog.className = 'print-dialog';
+  dialog.setAttribute('aria-labelledby', 'printTitle');
+  dialog.innerHTML = `<div class="print-toolbar">
+    <div><h2 id="printTitle">${esc(title)}</h2><p>${esc(subtitle)}</p></div>
+    <div class="print-toolbar-actions"><button type="button" class="ghost-action" data-close-print>Закрыть</button>
+      <button type="button" class="primary-action" data-print-document>Печать / PDF</button></div>
+  </div>
+  <form class="print-form" data-print-form>${docsHtml}</form>`;
+  document.body.append(dialog);
+  const form = dialog.querySelector('[data-print-form]');
+  form.onsubmit = event => event.preventDefault();
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => dialog.remove());
+  dialog.querySelector('[data-close-print]').onclick = () => dialog.close();
+  dialog.querySelector('[data-print-document]').onclick = () => window.print();
+  dialog.showModal();
+  dialog.scrollTop = 0;
+  dialog.querySelector('[data-close-print]').focus({preventScroll:true});
+}
+
+function storagePrint(record, client) {
+  if (!record) return;
+  const fio = client?.name || '***';
+  const phone = client?.phone || '***';
+  const full = `${fio}, тел. ${phone}`;
+  const dash = '—';
+  const condition = record.condition === 'new' ? 'НОВЫЕ' : 'Б.У.';
+  const contractNo = record.contract_no || '***';
+  const actNo = record.act_no || record.contract_no || '***';
+  const contractDate = storageDocDate(record.contract_date, '«**» *** 20** г.');
+  const actDate = storageDocDate(record.act_date, '«**» *** 20** г.');
+  const periodFrom = storageDocDate(record.period_from, '«**» *** 20** г.');
+  const periodTo = storageDocDate(record.period_to, '«**» *** 20** г.');
+  const fee = Number(record.fee) || 0;
+  const pf = (value, placeholder, width) => `<input class="pf" value="${esc(value ?? placeholder)}" size="${width || Math.max(8, String(value ?? placeholder).length + 2)}">`;
+  const contractHtml = `<article class="storage-doc storage-doc-contract">
+    <h1>Договор сезонного хранения автомобильных шин</h1>
+    <p style="text-align:center">№ ${pf(contractNo, '', 5)}&nbsp;&nbsp;от ${pf(contractDate, '', 16)}</p>
+    <p>ИП Алгачян А.В., именуемый в дальнейшем "Хранитель", в лице Алгачян Армена Владимировича, действующего на основании ОГРНИП 304263531600581, ИНН 263600358206, и</p>
+    <p style="text-align:center"><span class="pf storage-doc-contract-client" contenteditable="plaintext-only" role="textbox" aria-label="Поклажедатель и телефон" spellcheck="false">${esc(full)}</span><br><small>(Фамилия Имя Отчество, контактный номер телефона)</small></p>
+    <p>именуемый в дальнейшем "Поклажедатель", с другой стороны, заключили настоящий договор (далее «Договор») о нижеследующем:</p>
+    <p><b>1. Предмет договора.</b></p>
+    <p>1.1. Предметом договора является неподлежащие лицензированию услуги по сезонному хранению автомобильных шин и/или дисков принадлежащие Поклажедателю (далее «Имущество») и переданные на хранение Хранителю, согласно Акту приема-передачи № ${pf(actNo, '', 5)} от ${pf(actDate, '', 16)}.</p>
+    <p><b>2. Обязанности сторон.</b></p>
+    <p>2.1. Хранитель обязуется хранить Имущество, переданное ему Поклажедателем, и возвратить указанное Имущество в сохранности, а также, оказать дополнительные услуги, Поклажедателю, связанные с хранением (состав и стоимость таких услуг определяются в Акте, приема-передачи к Договору).</p>
+    <p>2.2. Хранитель обязан по требованию Поклажедателя возвратить принятое Имущество в течении 3-х суток с момента требования, заполнив после этого пункт «Выдан с хранения» в Акте приема-передачи.</p>
+    <p>2.3. Хранитель обязан возвратить Поклажедателю то же Имущество, которое было передано на хранение.</p>
+    <p>2.4. Хранитель обязуется принять для сохранности переданного ему Имущества меры, обязательность которых предусмотрена законом или нормами (противопожарными, санитарными, охранными).</p>
+    <p>2.5. Хранитель обязуется без согласия Поклажедателя не использовать переданное ему Имущество, а равно не предоставлять возможность пользоваться им третьим лицам.</p>
+    <p>2.6. По истечении срока хранения, обусловленного Договором, Поклажедатель обязан либо продлить Договор, либо в течение 3 дней забрать переданное на хранение Имущество. В случае, если Поклажедатель не забирает свое Имущество в установленный срок, он обязан оплатить весь срок дополнительного хранения согласно расценкам, установленным статье 3 Договора</p>
+    <p>2.7. Поклажедатель обязан выплатить Хранителю вознаграждение за хранение в размере и на условиях, предусмотренные настоящим Договором.</p>
+    <p><b>3. Сумма Договора и порядок расчётов.</b></p>
+    <p>3.1. Вознаграждение за хранение по настоящему договору определяется на основании Акта приема-передачи к Договору, в котором указывается количество единиц подлежащих хранению и составляет:<br>
+    - ${pf('175', '175', 5)} руб. за 1 единицу в месяц для дисков, шины (покрышки) с диском или без диска с размерами R13-R24;<br>
+    Под единицей в целях настоящего Договора понимается 1 (одна) автомобильная шина (покрышка) и/или диск и/или колесо в сборе.</p>
+    <p>3.2. Вознаграждение за хранение выплачивается Хранителю в момент сдачи имущества на хранение.</p>
+    <p>3.3. В цену включена стоимость услуги по вывозу колес Поклажедателя на склад Хранителя и обратная доставка. Поклажедатель оставляет за собой право забрать свое Имущество самостоятельно по адресу: Ставропольский край, город Ставрополь, переулок Каховский 38</p>
+    <p><b>4. Ответственность сторон и форс-мажор.</b></p>
+    <p>4.1. Хранитель отвечает за утрату, недостачу или повреждение Имущества, если не докажет, что утрата, недостача или повреждение произошли вследствие непреодолимой силы.</p>
+    <p>4.2. Убытки, причиненные Поклажедателю утратой, недостачей или повреждением Имущества, возмещаются Хранителю в размере остаточной стоимости Имущества с учетом его состояния на момент передачи, определяемой по соглашению сторон.</p>
+    <p>4.3. Если изменение условий хранения необходимо для устранения опасности утраты или повреждения Имущества, Хранитель вправе изменить место хранения, не уведомляя Поклажедателя.</p>
+    <p>4.4. Если по истечении срока хранения, Имущество не взято обратно Поклажедателем в течение 3 дней, он обязуется уплатить Хранителю неустойку в размере 10% от суммы вознаграждения согласно настоящего Договора за каждый просроченный день.</p>
+    <p>4.5. При неисполнении Поклажедателем своей обязанности взять Имущество обратно, в том числе при его уклонении от получения автошин и дисков, Хранитель вправе, через 60 суток после завершения срока настоящего Договора, утилизировать автошины и диски Поклажедателя без уведомления Поклажедателя. Остаточная стоимость автошин Поклажедателю в этом случае не выплачивается.</p>
+    <p>4.6. Сторона, не исполнившая или ненадлежащим образом исполнившая свои обязательства по Договору при выполнении его условий, несёт ответственность, если не докажет, что ненадлежащее исполнение обязательств оказалось невозможным вследствие непреодолимой силы (форс-мажор).</p>
+    <p><b>5. Срок действия Договора.</b></p>
+    <p>5.1. Настоящий Договор заключен сроком с ${pf(periodFrom, '', 16)} по ${pf(periodTo, '', 16)} и вступает в силу с момента заключения Договора.</p>
+    <p><b>6. Иные положения.</b></p>
+    <p>6.1. По всем вопросам, не предусмотренным настоящим Договором, стороны будут руководствоваться действующим законодательством Российской Федерации.</p>
+    <p>6.2. В случае возникновения споров по настоящему Договору стороны примут все меры к разрешению их путём переговоров между собой. Если стороны не смогут прийти к согласию, не решат спор путём переговоров, то данный спор подлежат рассмотрению в судебных органах.</p>
+    <p class="doc-sign">Поклажедатель: <span class="pf storage-doc-contract-client" contenteditable="plaintext-only" role="textbox" aria-label="Имя поклажедателя в договоре" spellcheck="false">${esc(fio)}</span><br>Хранитель: ИП Алгачян А.В.</p>
+    <p><b>ПОДПИСИ СТОРОН:</b></p>
+    <p>Поклажедатель: ${pf('', '', 8)} /(<span class="pf storage-doc-contract-client" contenteditable="plaintext-only" role="textbox" aria-label="Имя поклажедателя для подписи" spellcheck="false">${esc(fio)}</span>/&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Хранитель: ${pf('', '', 8)} /А.В. Алгачян</p></article>`;
+  const actHtml = `<article class="storage-doc storage-doc-act">
+    <h1>АКТ приема-передачи № ${pf(actNo, '***', 8)}</h1>
+    <p style="text-align:center">от ${pf(actDate, '«**» *** 20** г.', 28)}<br>к Договору сезонного хранения автомобильных шин № ${pf(contractNo, '***', 8)}<br>от ${pf(contractDate, '«**» *** 20** г.', 28)}</p>
+    <p>ИП Алгачян А.В., именуемый в дальнейшем "Хранитель", в лице Алгачян Армена Владимировича, действующего на основании ОГРНИП 304263531600581, ИНН 263600358206, и</p>
+    <div class="storage-client-fields">
+      <label>Имя: <span class="storage-client-field"><span class="pf storage-client-editable" contenteditable="plaintext-only" role="textbox" aria-label="Имя поклажедателя" spellcheck="false">${esc(fio)}</span></span></label>
+      <label>Телефон: <span class="storage-client-field"><span class="pf storage-client-editable" contenteditable="plaintext-only" role="textbox" aria-label="Телефон поклажедателя" spellcheck="false">${esc(phone)}</span></span></label>
+    </div>
+    <p>именуемый в дальнейшем "Поклажедатель", с другой стороны, подписали настоящий Акт приема-передачи (далее «Акт») к Договору сезонного хранения автомобильных шин № ${pf(contractNo, '***', 8)} от ${pf(contractDate, '«**» *** 20**г.', 28)} (далее «Договор») о нижеследующем:</p>
+    <p>Поклажедатель передает на хранение следующие Автошины / Колёса в сборе от автомобиля:</p>
+    <p style="text-align:center"><b>${pf(record.car, '*******', 48)}</b></p>
+    <p>в количестве ${pf(String(record.quantity), '4', 4)} штук, состояние – ${pf(condition, 'НОВЫЕ / Б.У.', 12)}<br>
+    Размер: ${pf(record.tire_set, '**', 24)} — Автошины / Колёса в сборе<br>
+    Производитель: ${pf(record.tire_brand, '***', 28)}<br>
+    Дата производства: ${pf(record.prod_year ? String(record.prod_year) : null, '20**', 6)}<br>
+    Сезонность: ${pf(record.season, '***', 28)}<br>
+    Наличие колпачков (если колеса в сборе): ${pf(record.caps || dash, '-', 16)}<br>
+    Наличие датчиков давления (если колеса в сборе): ${pf(record.sensors || dash, '-', 16)}<br>
+    Остаточная высота протектора: ${pf(record.tread_mm ? String(record.tread_mm) : null, '*', 6)} мм<br>
+    Наличие повреждений дисков (если колеса в сборе): ${pf(record.disk_damage || dash, '-', 16)}<br>
+    Повреждения шин: ${pf(record.tire_damage || dash, '-', 16)}.</p>
+    <p>Передача Автошин (колёс в сборе) Поклажедателем на хранение удостоверяется выдачей Поклажедателю второго экземпляра настоящего Акта, который возвращается Хранителю по окончании хранения.</p>
+    <p>Срок хранения истекает ${pf(periodTo, '"**" *** 20** г.', 28)}</p>
+    <p>Настоящий Акт составлен в двух экземплярах, имеющих равную юридическую силу, по одному для каждой из Сторон.</p>
+    <p>Общий размер вознаграждения Хранителя за хранение и оказываемые услуги составляет ${pf(fee ? fee.toLocaleString('ru-RU') : null, '***', 14)}<br>
+    (${pf(fee ? ruAmountWords(fee) : 'текстовый вид суммы', '***', 60)}) рублей, оплата указанного в настоящем пункте вознаграждения уплачивается в момент сдачи на хранение Автошин / Колёс в сборе.</p>
+    <p class="doc-sign">Поклажедатель:       /         ____/    ${pf(fio, '****', 24)}/&nbsp;&nbsp;&nbsp;&nbsp;Хранитель: ___/А.В. Алгачян</p>
+    <p>Тел. ${pf(phone, '***', 20)}&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Тел. 8 (962) 427-62-48</p>
+    <p>М.П.</p>
+    <p><b>Выдан с хранения</b></p>
+    <p>Дата:_______________<br>Сумма оплаты:________________</p>
+    <p>Поклажедатель:       /         ____/    Хранитель: /А.В. Алгачян</p>
+    <p>Тел._____________________&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Тел. 8 (962) 427-62-48</p>
+    <p>М.П.</p></article>`;
+  storageDocWindow('Печать документов по хранению', `Запись №${record.id} · ${fio}. Динамические поля можно менять перед печатью.`, contractHtml + actHtml);
 }
 
 function clientFields() {
@@ -1094,7 +2001,7 @@ function clientCodePreview(name, phone) {
   return code || '—';
 }
 
-async function submitWorkspaceForm(form, revision, path, payload, confirmation, method = 'POST', verify = null) {
+async function submitWorkspaceForm(form, revision, path, payload, confirmation, method = 'POST') {
   if (form.dataset.saving) return;
   form.dataset.saving = 'true';
   const submit = form.querySelector('[type="submit"]');
@@ -1103,7 +2010,6 @@ async function submitWorkspaceForm(form, revision, path, payload, confirmation, 
   errorBox.hidden = true;
   try {
     await api(path,{method,body:JSON.stringify(payload)});
-    if (verify) await verify();
     if (revision === workspaceRevision) workspace();
     message(confirmation,'success');
   } catch (error) {
@@ -1152,7 +2058,15 @@ function clientForm(revision, client = null) {
 
 function orderForm(selected, clients, revision, order = null, presetClientId = null) {
   clients = clients || [];
-  const host = document.getElementById('formHost');
+  const formHost = document.getElementById('formHost');
+  const dialog = order ? document.createElement('dialog') : null;
+  if (dialog) {
+    dialog.className = 'order-edit-dialog';
+    dialog.setAttribute('aria-labelledby', 'orderFormTitle');
+    dialog.addEventListener('close', () => dialog.remove(), {once:true});
+    formHost.replaceChildren(dialog);
+  }
+  const host = dialog ?? formHost;
   const supplierOptions = suppliers.map(supplier => `<option>${esc(supplier)}</option>`).join('');
   const clientOptions = clients.map(client => `<option value="${client.id}" ${client.id === order?.client_id || client.id === presetClientId ? 'selected' : ''}>${esc(client.code || client.name)}</option>`).join('');
   const creating = !order && clients.length === 0;
@@ -1174,7 +2088,7 @@ function orderForm(selected, clients, revision, order = null, presetClientId = n
   </div>`;
   host.innerHTML = `<form class="modal order-form" id="orderForm">
     <div class="form-heading">
-      <h2>${order ? `Заказ №${order.id}` : 'Новый заказ'}</h2>
+      <h2 id="orderFormTitle">${order ? `Изменить заказ №${order.id}` : 'Новый заказ'}</h2>
       ${order?.created_at ? `<span class="eyebrow">от ${esc(shortDate(order.created_at))}</span>` : ''}
     </div>
     <div class="form-fields">
@@ -1200,6 +2114,7 @@ function orderForm(selected, clients, revision, order = null, presetClientId = n
       <label class="field full">Комментарий<textarea name="comment" rows="2" maxlength="2000" placeholder="Например: предоплата 5 000 ₽, звонить перед приездом">${esc(order?.comment ?? '')}</textarea></label>
       <label class="field">Сумма заказа, ₽ *<input name="total_amount" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(order?.total_amount ?? '')}" required></label>
       <label class="field">Задаток, ₽<input name="deposit" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(order?.deposit ?? '5000')}" required></label>
+      <label class="field">Ориентировочно до<input name="expected_receive_date" type="date" value="${esc(order?.expected_receive_date ?? '')}"></label>
       <div class="calc-line full"><span>Остаток</span><strong id="remainder">0 ₽</strong></div>
     </div>
     <p class="form-error" role="alert" hidden></p>
@@ -1276,7 +2191,10 @@ function orderForm(selected, clients, revision, order = null, presetClientId = n
     if (client) showClientCard(client, revision, clients);
     else message('Сначала выберите клиента из списка.');
   };
-  form.querySelector('[data-close-order]').onclick = () => host.replaceChildren();
+  form.querySelector('[data-close-order]').onclick = () => {
+    if (dialog) dialog.close();
+    else host.replaceChildren();
+  };
 
   const modeButtons = form.querySelectorAll('[data-client-mode]');
   const existing = form.querySelector('[data-client-existing]');
@@ -1307,27 +2225,42 @@ function orderForm(selected, clients, revision, order = null, presetClientId = n
       total_amount: values.get('total_amount'),
       deposit: values.get('deposit'),
       status: values.get('status'),
+      expected_receive_date: values.get('expected_receive_date') || null,
       items
     };
     submitWorkspaceForm(form, revision, order ? `/orders/${order.id}` : '/orders', payload,
       order ? 'Изменения сохранены.' : (creatingNow ? 'Заказ и клиент созданы.' : 'Заказ создан.'), order ? 'PUT' : 'POST');
   };
-  if (!order) controls.client_id.focus();
+  if (dialog) dialog.showModal();
+  else controls.client_id.focus();
 }
 
 function loginView(){
-  document.querySelector('.role-switch').innerHTML = '<span class="login-hint">Войдите с рабочим логином сотрудника</span>';
+  const demo = window.alautoPreview?.login;
+  document.querySelector('.role-switch').innerHTML = demo
+    ? '<span class="login-hint">Локальный демо-стенд · данные учебные</span>'
+    : '<span class="login-hint">Войдите с рабочим логином сотрудника</span>';
   document.querySelector('.employee-tabs').innerHTML = '';
   employeeContent.innerHTML = `<form id="loginForm" class="modal visible">
     <h4>Вход для сотрудников</h4>
     <div class="form-fields">
-      <div class="field full"><label>Логин</label><input name="login" autocomplete="username" required></div>
-      <div class="field full"><label>Пароль</label><input name="password" type="password" autocomplete="current-password" required></div>
+      <div class="field full"><label>Логин</label><input name="login" autocomplete="username" required${demo ? ' value="admin"' : ''}></div>
+      <div class="field full"><label>Пароль</label><input name="password" type="password" autocomplete="current-password" required${demo ? ' value="admin"' : ''}></div>
     </div>
     <p class="form-error" role="alert" hidden></p>
     <div class="form-actions"><button class="primary-action">Войти</button></div>
+    ${demo ? `<p class="notice">Демо-доступ: <b>admin / admin</b> — администратор, <b>employee / employee</b> — сотрудник.</p>
+      <div class="demo-accounts"><button type="button" class="ghost-action" data-demo-login="admin">Войти как администратор</button>
+        <button type="button" class="ghost-action" data-demo-login="employee">Войти как сотрудник</button></div>` : ''}
   </form>`;
   loginForm.onsubmit = login;
+  for (const button of employeeContent.querySelectorAll('[data-demo-login]')) {
+    button.onclick = () => {
+      loginForm.elements.login.value = button.dataset.demoLogin;
+      loginForm.elements.password.value = button.dataset.demoLogin;
+      loginForm.requestSubmit();
+    };
+  }
   loginForm.elements.login.focus();
 }
 async function login(e){
@@ -1336,18 +2269,55 @@ async function login(e){
   const f = new FormData(form);
   const errorBox = form.querySelector('.form-error');
   try{
-    const r = await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:f.get('login'),password:f.get('password')})});
-    const d = await r.json();
-    if(!r.ok) throw Error(d.detail||'Не удалось войти');
+    let d;
+    if (window.alautoPreview) d = window.alautoPreview.login(f.get('login'), f.get('password'));
+    else {
+      const r = await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:f.get('login'),password:f.get('password')})});
+      d = await r.json();
+      if(!r.ok) throw Error(d.detail||'Не удалось войти');
+    }
     state.user = {...d.user, token: d.access_token};
-    localStorage.setItem('alauto_session', JSON.stringify(state.user));
+    if (!window.alautoPreview) localStorage.setItem('alauto_session', JSON.stringify(state.user));
     workspace();
   } catch(err){
     message(err.message);
     if (errorBox && form.isConnected) { errorBox.textContent = err.message; errorBox.hidden = false; }
   }
 }
-async function inventoryView(){employeeContent.innerHTML='<div class="workspace-header"><div><h3>Номенклатура</h3><p>Excel сначала проходит предварительную проверку.</p></div><button class="primary-action" id="addProduct">+ Товар</button></div><div id="formHost"></div><div class="upload-zone"><strong>Импорт из Excel</strong>Выберите .xlsx: данные не будут записаны до подтверждения.<br><input type="file" accept=".xlsx,.xlsm" id="excelImport"></div><div id="importResult"></div>';addProduct.onclick=productForm;excelImport.onchange=previewImport}
+async function inventoryView(){if(window.alautoPreview?.employeeDemo) return demoInventoryView();employeeContent.innerHTML='<div class="workspace-header"><div><h3>Номенклатура</h3><p>Excel сначала проходит предварительную проверку.</p></div><button class="primary-action" id="addProduct">+ Товар</button></div><div id="formHost"></div><div class="upload-zone"><strong>Импорт из Excel</strong>Выберите .xlsx: данные не будут записаны до подтверждения.<br><input type="file" accept=".xlsx,.xlsm" id="excelImport"></div><div id="importResult"></div>';addProduct.onclick=productForm;excelImport.onchange=previewImport;
+  const stockHost = document.createElement('div');
+  stockHost.className = 'workspace-table';
+  employeeContent.append(stockHost);
+  await showOnecInventory(stockHost);
+}
+async function demoInventoryView() {
+  const revision = workspaceRevision;
+  const products = await api('/products');
+  if (revision !== workspaceRevision) return;
+  const rows = products.map(product => `<tr><td>${esc(product.brand)} ${esc(product.model)}</td><td>${money(product.price)} ₽</td><td>${esc(product.stock)}</td>
+    <td><button type="button" class="ghost-action" data-product-id="${esc(product.id)}">Редактировать</button></td></tr>`).join('');
+  employeeContent.innerHTML = workspaceHeading('Номенклатура', '+ Товар', 'addProduct') +
+    `<div class="workspace-table"><table class="data-table"><thead><tr><th>Товар</th><th>Цена</th><th>Остаток</th><th>Действие</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  document.getElementById('addProduct').onclick = productForm;
+  for (const button of employeeContent.querySelectorAll('[data-product-id]')) {
+    button.onclick = () => {
+      const product = products.find(row => String(row.id) === button.dataset.productId);
+      const host = document.getElementById('formHost');
+      host.innerHTML = `<form class="modal"><h2>${esc(product.model)}</h2><div class="form-fields">
+        <label class="field">Цена, ₽<input name="price" type="number" min="0" step="0.01" required value="${esc(product.price)}"></label>
+        <label class="field">Остаток<input name="stock" type="number" min="0" step="1" required value="${esc(String(product.stock).replace(/^>/, ''))}"></label>
+        </div><p class="form-error" role="alert" hidden></p><div class="form-actions"><button class="primary-action" type="submit">Сохранить</button></div></form>`;
+      const form = host.querySelector('form');
+      form.onsubmit = event => {
+        event.preventDefault();
+        const values = new FormData(form);
+        submitWorkspaceForm(form, revision, '/products/' + product.id,
+          {price:Number(values.get('price')), stock:Number(values.get('stock'))}, 'Товар обновлён.', 'PUT');
+      };
+      form.elements.price.focus();
+    };
+  }
+}
 function productForm(){formHost.innerHTML='<form class="modal visible" id="productForm"><h4>Новый товар</h4><div class="form-fields"><div class="field"><label>Тип</label><select name="type" id="productType"><option value="tire">Шина</option><option value="wheel">Диск</option></select></div><div class="field"><label>Бренд *</label><input name="brand" required></div><div class="field"><label>Модель *</label><input name="model" required></div><div class="field"><label>Цена, ₽ *</label><input name="price" type="number" min="0" required></div><div class="field"><label>Остаток *</label><input name="stock" type="number" min="0" required></div><div class="field"><label id="specALabel">Ширина *</label><input name="a" required></div><div class="field"><label id="specBLabel">Профиль *</label><input name="b" required></div><div class="field"><label id="specCLabel">Диаметр *</label><input name="c" required></div></div><p class="notice" id="productHint">Шина будет добавлена как летняя с индексом нагрузки «—». Для полного набора характеристик используйте Excel.</p><div class="form-actions"><button class="primary-action">Сохранить</button></div></form>';const f=document.getElementById('productForm'),update=()=>{const tire=f.type.value==='tire';specALabel.textContent=tire?'Ширина *':'Диаметр *';specBLabel.textContent=tire?'Профиль *':'Разболтовка *';specCLabel.textContent=tire?'Диаметр *':'Цвет *';productHint.textContent=tire?'Шина будет добавлена как летняя с индексом нагрузки «—». Для полного набора характеристик используйте Excel.':'Для диска ширина 7J, ЦО 66.1 и ET 35 указываются по умолчанию; полный набор характеристик можно загрузить Excel.'};f.type.onchange=update;f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(f)),tire=d.type==='tire',payload={type:d.type,brand:d.brand,model:d.model,price:+d.price,stock:+d.stock,[tire?'tire':'wheel']:tire?{width:+d.a,profile:+d.b,diameter:+d.c,season:'Лето',load_index:'—'}:{diameter:+d.a,bolt_pattern:d.b,width:7,center_bore:66.1,et:35,color:d.c}};try{await api('/products',{method:'POST',body:JSON.stringify(payload)});message('Товар добавлен.','success');inventoryView();loadCatalog()}catch(x){message(x.message)}}}
 async function previewImport(e) {
   const file = e.target.files[0];
@@ -1372,14 +2342,20 @@ async function previewImport(e) {
   }
 }
 async function confirmImport(){try{await api('/import/products/confirm',{method:'POST',body:JSON.stringify({rows:state.importRows})});state.importRows=[];message('Импорт подтверждён.','success');inventoryView();loadCatalog()}catch(e){message(e.message)}}
-async function mailingsView(){try{const rows=await api('/mailings');employeeContent.innerHTML=`<div class="workspace-header"><div><h3>Рассылки</h3><p>Сохраняются только черновики.</p></div></div><form id="mailingForm" class="mailing-card"><div class="field"><label>Тема</label><input name="subject" required></div><div class="field" style="margin-top:12px"><label>Текст</label><textarea name="text" required></textarea></div><div class="form-actions"><button class="primary-action">Сохранить черновик</button></div></form>${rows.length?`<table class="data-table"><tbody>${rows.map(m=>`<tr><td>${esc(m.subject)}</td><td>${esc(m.status)}</td></tr>`).join('')}</tbody></table>`:'<p class="empty-state">Черновиков пока нет.</p>'}`;mailingForm.onsubmit=async e=>{e.preventDefault();try{await api('/mailings',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(e.currentTarget)))});message('Черновик сохранён.','success');mailingsView()}catch(x){message(x.message)}}}catch(e){employeeContent.innerHTML=`<p class="empty-state">${esc(e.message)}</p>`}}
+async function mailingsView(){try{const rows=await api('/mailings');employeeContent.innerHTML=`<div class="workspace-header"><div><h3>Рассылки</h3><p>${window.alautoPreview?.employeeDemo ? 'В деморежиме доступен просмотр черновиков.' : 'Сохраняются только черновики.'}</p></div></div><form id="mailingForm" class="mailing-card"><div class="field"><label>Тема</label><input name="subject" required></div><div class="field" style="margin-top:12px"><label>Текст</label><textarea name="text" required></textarea></div><div class="form-actions"><button class="primary-action">Сохранить черновик</button></div></form>${rows.length?`<table class="data-table"><tbody>${rows.map(m=>`<tr><td>${esc(m.subject)}</td><td>${esc(m.status)}</td></tr>`).join('')}</tbody></table>`:'<p class="empty-state">Черновиков пока нет.</p>'}`;mailingForm.onsubmit=async e=>{e.preventDefault();try{await api('/mailings',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(e.currentTarget)))});message('Черновик сохранён.','success');mailingsView()}catch(x){message(x.message)}}}catch(e){employeeContent.innerHTML=`<p class="empty-state">${esc(e.message)}</p>`}}
 function openDrawer(tab = 'orders', product = null) {
+  if (window.alautoPreview && !window.alautoPreview.employeeDemo) {
+    message('Кабинет и заказы доступны в рабочей версии сайта.');
+    return;
+  }
   state.tab = tab;
   state.selected = product;
   toggleDrawer(true);
   state.user ? workspace() : loginView();
 }
-try { state.user = JSON.parse(localStorage.getItem('alauto_session')); } catch (_) { state.user = null; }
+if (!window.alautoPreview) {
+  try { state.user = JSON.parse(localStorage.getItem('alauto_session')); } catch (_) { state.user = null; }
+}
 document.querySelectorAll('.nav-link[data-view]').forEach(button => {
   button.onclick = () => switchView(button.dataset.view);
 });
@@ -1400,7 +2376,38 @@ employeeEntry.onclick = () => openDrawer();
 closeDrawer.onclick = () => toggleDrawer(false);
 document.getElementById('workspaceBrand').onclick = () => toggleDrawer(false);
 renderFilters();
+renderSourceButtons();
 loadCatalog();
+
+// Запрет изменения чисел в полях ввода колесом мыши (2026-11-28) — действует на всех формах.
+document.addEventListener('wheel', event => {
+  const target = event.target;
+  if (target instanceof HTMLInputElement && target.type === 'number' && document.activeElement === target) {
+    event.preventDefault();
+  }
+}, {passive:false});
+
+// При открытии сайта кабинет сотрудника сразу проваливается к списку заказов (2026-11-28).
+if (state.user) openDrawer('orders');
+
+async function showOnecInventory(host) {
+  host.textContent = 'Загрузка остатков своего склада…';
+  try {
+    const list = await api('/products');
+    if (!host.isConnected) return;
+    const own = list.filter(p => p.active && p.supplier === 'Свой склад (1С)');
+    if (!own.length) {
+      host.textContent = 'На своём складе пока нет опубликованных позиций из 1С.';
+      return;
+    }
+    const rows = own.map(p => `<tr><td>${p.type === 'tire' ? 'Шина' : 'Диск'}</td>
+      <td>${esc(p.brand)} ${esc(p.model)}</td><td>${money(p.price)} ₽</td><td>${esc(p.stock)} шт.</td></tr>`).join('');
+    host.innerHTML = `<table class="data-table"><caption>Свой склад · 1С</caption>
+      <thead><tr><th>Тип</th><th>Товар</th><th>Цена</th><th>Остаток</th></tr></thead><tbody>${rows}</tbody></table>`;
+  } catch {
+    if (host.isConnected) host.textContent = 'Не удалось загрузить остатки своего склада. Откройте раздел повторно.';
+  }
+}
 
 
 

@@ -4,9 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#090909" />
-    <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v=20261122-logo" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico?v=20261202-alavto" sizes="16x16 32x32 48x48" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=20261129" />
+    <meta name="yandex-verification" content="d16ea7a3dab0cb00" />
     <title>АлАвто — шины и диски</title>
-    <link rel="stylesheet" href="styles.css?v=20261126-branch-switch" />
+    <link rel="stylesheet" href="styles.css?v=20261205-order-print" />
   </head>
   <body>
     <div class="japanese-backdrop" aria-hidden="true" lang="ja">
@@ -29,10 +31,10 @@
     <div class="site-shell" id="publicSite">
       <header class="topbar">
         <div class="topbar-inner">
-          <a class="brand" href="#catalog" aria-label="АлАвто — каталог">
-            <span class="brand-category">Шины, диски, сервис</span>
+          <a class="brand" href="#catalog" aria-label="АлАвто — официальный представитель Yokohama">
             <img src="assets/logo.png" alt="АлАвто" width="2203" height="714" />
-            <span class="brand-yokohama">Yokohama</span>
+            <span class="brand-x" aria-hidden="true">×</span>
+            <img class="brand-yokohama" src="assets/yokohama.png" alt="Yokohama" width="606" height="121" />
           </a>
           <nav class="public-nav" aria-label="Основная навигация">
             <button type="button" class="nav-link active" data-view="tires" aria-pressed="true">Шины</button>
@@ -69,9 +71,9 @@
             </details>
           </form>
 
-          <div class="catalog-sources" role="group" aria-label="Варианты наличия"><button type="button" data-source="" aria-pressed="true">Все варианты</button><button type="button" data-source="1" aria-pressed="false">Вариант 1</button><button type="button" data-source="2" aria-pressed="false">Вариант 2</button></div>
+          <div class="catalog-sources" data-view="tires" role="group" aria-label="Варианты наличия"><button type="button" data-source="" aria-pressed="true">Все варианты</button><button type="button" data-source="1" aria-pressed="false">Вариант 1</button><button type="button" data-source="2" aria-pressed="false">Вариант 2</button></div>
           <div class="product-grid" id="productGrid" aria-live="polite"></div>
-          <div class="catalog-sources" role="group" aria-label="Варианты наличия"><button type="button" data-source="" aria-pressed="true">Все варианты</button><button type="button" data-source="1" aria-pressed="false">Вариант 1</button><button type="button" data-source="2" aria-pressed="false">Вариант 2</button></div>
+          <div class="catalog-sources" data-view="tires" role="group" aria-label="Варианты наличия"><button type="button" data-source="" aria-pressed="true">Все варианты</button><button type="button" data-source="1" aria-pressed="false">Вариант 1</button><button type="button" data-source="2" aria-pressed="false">Вариант 2</button></div>
           <nav class="catalog-pagination" id="catalogPagination" aria-label="Страницы каталога" hidden>
             <button type="button" id="previousCatalogPage">← Назад</button>
             <span id="catalogPageStatus" aria-live="polite"></span>
@@ -92,9 +94,9 @@
       <header class="topbar">
         <div class="topbar-inner workspace-topbar">
           <button type="button" class="brand workspace-brand" id="workspaceBrand" aria-label="АлАвто — вернуться в каталог">
-            <span class="brand-category">Шины, диски, сервис</span>
             <img src="assets/logo.png" alt="АлАвто" width="2203" height="714" />
-            <span class="brand-yokohama">Yokohama</span>
+            <span class="brand-x" aria-hidden="true">×</span>
+            <img class="brand-yokohama" src="assets/yokohama.png" alt="Yokohama" width="606" height="121" />
           </button>
           <nav class="public-nav employee-tabs" aria-label="Разделы кабинета"></nav>
           <button type="button" class="employee-entry" id="closeDrawer">← В каталог</button>
@@ -146,7 +148,7 @@
       </figure>
     </dialog>
     <script src="wheel-fit.js?v=20261122-live"></script>
-    <script src="app.js?v=20261126-branch-switch"></script>
+    <script src="app.js?v=20261205-order-print"></script>
   </body>
 </html>
 

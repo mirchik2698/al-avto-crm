@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:8080"
     initial_admin_login: str = "admin"
     initial_admin_password: str = "change-me"
+    storage_photo_dir: str = "storage-photos"
 
 @lru_cache
 def get_settings() -> Settings:
